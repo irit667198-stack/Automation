@@ -1,0 +1,1047 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Edit3,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  formatJalaliDateTime,
+  getDefaultPermissionsForRole,
+  ROLE_LABELS_FA,
+  toPersianDigits,
+  type Conversation,
+  type Message,
+  type SmsLog,
+  type SmsProvider,
+  type SmsSettings,
+  type UserPermissions,
+  type UserPublic,
+  type UserRole,
+  type WorkflowStageConfig,
+} from '../shared/workflow';
+import { apiRequest } from '../utils/api';
+
+type AdminTab = 'users' | 'workflow' | 'sms' | 'messenger';
+
+const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
+  { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
+  { key: 'approveProforma', label: 'تایید پیش‌فاکتور (مدیر فروش)' },
+  { key: 'approveFinance', label: 'تایید واحد مالی' },
+  { key: 'finalSalesApproval', label: 'تایید نهایی مدیر فروش' },
+  { key: 'sendCustomerLink', label: 'ارسال لینک مشتری' },
+  { key: 'warehouseDispatch', label: 'کاربر مجاز ارسال به انبار (پس از تایید مشتری)' },
+  { key: 'warehouseFulfillment', label: 'اقدام و تکمیل انبار' },
+  { key: 'createOfficialChannels', label: 'ایجاد کانال‌های رسمی' },
+];
+
+const SMS_VARIABLES = ['{customer}', '{invoice_no}', '{link}', '{amount}', '{order_id}'];
+
+interface AdminCmsPanelProps {
+  token: string;
+  currentUser: UserPublic;
+  onWorkflowStagesChanged: (stages: WorkflowStageConfig[]) => void;
+  onMessengerChanged: () => void;
+}
+
+export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
+  token,
+  currentUser,
+  onWorkflowStagesChanged,
+  onMessengerChanged,
+}) => {
+  const [activeTab, setActiveTab] = useState<AdminTab>('users');
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+
+  // Tab 1: Users
+  const [users, setUsers] = useState<UserPublic[]>([]);
+  const [userModalOpen, setUserModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<UserPublic | null>(null);
+  const [formFullName, setFormFullName] = useState('');
+  const [formUsername, setFormUsername] = useState('');
+  const [formPassword, setFormPassword] = useState('');
+  const [formMobile, setFormMobile] = useState('');
+  const [formRole, setFormRole] = useState<UserRole>('SALES_REP');
+  const [formDepartment, setFormDepartment] = useState('');
+  const [formActive, setFormActive] = useState(true);
+  const [formPerms, setFormPerms] = useState<UserPermissions>(getDefaultPermissionsForRole('SALES_REP'));
+
+  // Tab 2: Workflow Stages
+  const [stages, setStages] = useState<WorkflowStageConfig[]>([]);
+
+  // Tab 3: SMS Settings & Logs
+  const [smsSettings, setSmsSettings] = useState<SmsSettings>({
+    isActive: true,
+    provider: 'TEST',
+    apiKey: '',
+    username: '',
+    senderLine: '',
+    patternCode: '',
+  });
+  const [smsLogs, setSmsLogs] = useState<SmsLog[]>([]);
+  const [smsSearch, setSmsSearch] = useState('');
+
+  // Tab 4: Messenger Moderation
+  const [adminConvs, setAdminConvs] = useState<Conversation[]>([]);
+  const [newChannelTitle, setNewChannelTitle] = useState('');
+  const [selectedConvForMod, setSelectedConvForMod] = useState<Conversation | null>(null);
+  const [convModMessages, setConvModMessages] = useState<Message[]>([]);
+
+  async function loadUsers() {
+    const res = await apiRequest<{ users: UserPublic[] }>('/api/admin/users', { token });
+    setUsers(res.users);
+  }
+
+  async function loadStages() {
+    const res = await apiRequest<{ stages: WorkflowStageConfig[] }>('/api/admin/workflow-stages', { token });
+    setStages(res.stages);
+    onWorkflowStagesChanged(res.stages);
+  }
+
+  async function loadSms(search = smsSearch) {
+    const [settingsRes, logsRes] = await Promise.all([
+      apiRequest<{ settings: SmsSettings }>('/api/admin/sms-settings', { token }),
+      apiRequest<{ logs: SmsLog[] }>(`/api/admin/sms-logs?q=${encodeURIComponent(search)}`, { token }),
+    ]);
+    setSmsSettings(settingsRes.settings);
+    setSmsLogs(logsRes.logs);
+  }
+
+  async function loadAdminMessenger() {
+    const res = await apiRequest<{ conversations: Conversation[] }>('/api/admin/messenger/conversations', {
+      token,
+    });
+    setAdminConvs(res.conversations);
+  }
+
+  useEffect(() => {
+    setError('');
+    setNotice('');
+    if (activeTab === 'users') void loadUsers().catch((e) => setError((e as Error).message));
+    if (activeTab === 'workflow') void loadStages().catch((e) => setError((e as Error).message));
+    if (activeTab === 'sms') void loadSms().catch((e) => setError((e as Error).message));
+    if (activeTab === 'messenger') {
+      void Promise.all([loadUsers(), loadAdminMessenger()]).catch((e) => setError((e as Error).message));
+    }
+  }, [activeTab]);
+
+  function openCreateUserModal() {
+    setEditingUser(null);
+    setFormFullName('');
+    setFormUsername('');
+    setFormPassword('');
+    setFormMobile('');
+    setFormRole('SALES_REP');
+    setFormDepartment(ROLE_LABELS_FA.SALES_REP);
+    setFormActive(true);
+    setFormPerms(getDefaultPermissionsForRole('SALES_REP'));
+    setUserModalOpen(true);
+  }
+
+  function openEditUserModal(u: UserPublic) {
+    setEditingUser(u);
+    setFormFullName(u.fullName);
+    setFormUsername(u.username);
+    setFormPassword('');
+    setFormMobile(u.mobile);
+    setFormRole(u.role);
+    setFormDepartment(u.department);
+    setFormActive(u.isActive);
+    setFormPerms({ ...u.permissions });
+    setUserModalOpen(true);
+  }
+
+  async function handleSaveUser(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      if (editingUser) {
+        await apiRequest(`/api/admin/users/${editingUser.id}`, {
+          method: 'PUT',
+          token,
+          body: {
+            fullName: formFullName,
+            username: formUsername,
+            password: formPassword || undefined,
+            mobile: formMobile,
+            role: formRole,
+            department: formDepartment,
+            isActive: formActive,
+            permissions: formPerms,
+          },
+        });
+        setNotice(`اطلاعات و دسترسی‌های «${formFullName}» ذخیره شد.`);
+      } else {
+        await apiRequest('/api/admin/users', {
+          method: 'POST',
+          token,
+          body: {
+            fullName: formFullName,
+            username: formUsername,
+            password: formPassword,
+            mobile: formMobile,
+            role: formRole,
+            department: formDepartment,
+            isActive: formActive,
+            permissions: formPerms,
+          },
+        });
+        setNotice(`کاربر جدید «${formFullName}» ایجاد شد.`);
+      }
+      setUserModalOpen(false);
+      await loadUsers();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleTogglePermissionInline(u: UserPublic, permKey: keyof UserPermissions) {
+    setError('');
+    try {
+      const updatedPerms = { ...u.permissions, [permKey]: !u.permissions[permKey] };
+      await apiRequest(`/api/admin/users/${u.id}`, {
+        method: 'PUT',
+        token,
+        body: { permissions: updatedPerms },
+      });
+      await loadUsers();
+      setNotice(`دسترسی «${u.fullName}» بروزرسانی شد.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteUser(u: UserPublic) {
+    setError('');
+    try {
+      await apiRequest(`/api/admin/users/${u.id}`, { method: 'DELETE', token });
+      await loadUsers();
+      setNotice(`کاربر «${u.fullName}» حذف شد.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleSaveStage(stage: WorkflowStageConfig) {
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(`/api/admin/workflow-stages/${encodeURIComponent(stage.stepKey)}`, {
+        method: 'PUT',
+        token,
+        body: {
+          title: stage.title,
+          description: stage.description,
+          smsEnabled: stage.smsEnabled,
+          smsTemplate: stage.smsTemplate,
+        },
+      });
+      await loadStages();
+      setNotice(`تنظیمات مرحله ${toPersianDigits(stage.stepNumber)} ذخیره شد.`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleSaveSmsSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest('/api/admin/sms-settings', {
+        method: 'PUT',
+        token,
+        body: smsSettings,
+      });
+      setNotice('تنظیمات درگاه پیامک ذخیره شد.');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleCreateOfficialChannel(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newChannelTitle.trim()) return;
+    setError('');
+    try {
+      await apiRequest('/api/admin/messenger/channels', {
+        method: 'POST',
+        token,
+        body: { title: newChannelTitle.trim(), memberIds: users.map((u) => u.id) },
+      });
+      setNewChannelTitle('');
+      await loadAdminMessenger();
+      onMessengerChanged();
+      setNotice('کانال رسمی جدید ایجاد و تمامی کاربران به آن اضافه شدند.');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleInspectConv(conv: Conversation) {
+    setSelectedConvForMod(conv);
+    try {
+      const res = await apiRequest<{ messages: Message[] }>(
+        `/api/messenger/conversations/${conv.id}/messages`,
+        { token },
+      );
+      setConvModMessages(res.messages);
+    } catch {
+      setConvModMessages([]);
+    }
+  }
+
+  async function handleDeleteConv(convId: number) {
+    try {
+      await apiRequest(`/api/admin/messenger/conversations/${convId}`, { method: 'DELETE', token });
+      if (selectedConvForMod?.id === convId) {
+        setSelectedConvForMod(null);
+        setConvModMessages([]);
+      }
+      await loadAdminMessenger();
+      onMessengerChanged();
+      setNotice('کانال یا گروه حذف شد.');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function handleDeleteMessage(msgId: number) {
+    try {
+      await apiRequest(`/api/admin/messenger/messages/${msgId}`, { method: 'DELETE', token });
+      setConvModMessages((prev) => prev.filter((m) => m.id !== msgId));
+      setNotice('پیام حذف شد.');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">پنل مدیریت جامع و داینامیک (CMS)</h1>
+          <p className="text-xs text-slate-500 mt-1">
+            تنظیم ماتریس دسترسی کاربران، شخصی‌سازی مراحل گردش کار، درگاه پیامک و نظارت بر پیام‌رسان
+          </p>
+        </div>
+      </div>
+
+      {/* 4 CMS Tabs */}
+      <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
+        {(
+          [
+            { id: 'users', label: 'کاربران و دسترسی‌ها' },
+            { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
+            { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
+            { id: 'messenger', label: 'مدیریت پیام‌رسان' },
+          ] as { id: AdminTab; label: string }[]
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setActiveTab(t.id)}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === t.id
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {error && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+      {notice && (
+        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {/* TAB 1: Users & Granular Permission Matrix */}
+      {activeTab === 'users' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">فهرست کاربران و ماتریس دسترسی‌ها</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                تعیین دقیق دسترسی‌های هر کاربر از جمله «کاربر مجاز ارسال به انبار» پس از تایید مشتری
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openCreateUserModal}
+              className="px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>افزودن کاربر</span>
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-right border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <th className="py-3 px-3 whitespace-nowrap">کاربر</th>
+                  <th className="py-3 px-3 whitespace-nowrap">موبایل</th>
+                  <th className="py-3 px-3 whitespace-nowrap">نقش و وضعیت</th>
+                  {PERMISSION_LABELS.map((p) => (
+                    <th key={p.key} className="py-3 px-2 text-center min-w-[85px]">
+                      {p.label}
+                    </th>
+                  ))}
+                  <th className="py-3 px-3 text-left whitespace-nowrap">عملیات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {users.map((u) => (
+                  <tr key={u.id} className="hover:bg-slate-50/70">
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <div className="font-semibold text-slate-900">{u.fullName}</div>
+                      <div className="text-[11px] text-slate-500 font-mono" dir="ltr">
+                        {u.username}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums" dir="ltr">
+                      {u.mobile}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <div className="text-slate-800 font-medium">{ROLE_LABELS_FA[u.role]}</div>
+                      <div className={u.isActive ? 'text-emerald-700' : 'text-red-600'}>
+                        {u.isActive ? 'فعال' : 'غیرفعال'}
+                      </div>
+                    </td>
+                    {PERMISSION_LABELS.map((p) => (
+                      <td key={p.key} className="py-3 px-2 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${p.label} برای ${u.fullName}`}
+                          checked={u.permissions[p.key]}
+                          onChange={() => void handleTogglePermissionInline(u, p.key)}
+                          className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                        />
+                      </td>
+                    ))}
+                    <td className="py-3 px-3 whitespace-nowrap text-left">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditUserModal(u)}
+                          aria-label={`ویرایش ${u.fullName}`}
+                          className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded cursor-pointer"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        {u.id !== currentUser.id && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteUser(u)}
+                            aria-label={`حذف ${u.fullName}`}
+                            className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: Dynamic Workflow CMS */}
+      {activeTab === 'workflow' && (
+        <div className="space-y-4">
+          {stages.map((st, idx) => (
+            <div key={st.stepKey} className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-bold text-blue-700 tabular-nums">
+                    مرحله {toPersianDigits(st.stepNumber)}
+                  </span>
+                  <span className="text-slate-300">·</span>
+                  <span className="text-xs font-mono text-slate-500">{st.stepKey}</span>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={st.smsEnabled}
+                    onChange={(e) => {
+                      const next = [...stages];
+                      next[idx] = { ...st, smsEnabled: e.target.checked };
+                      setStages(next);
+                    }}
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>ارسال پیامک خودکار برای این مرحله فعال باشد</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">عنوان فارسی مرحله</label>
+                  <input
+                    type="text"
+                    value={st.title}
+                    onChange={(e) => {
+                      const next = [...stages];
+                      next[idx] = { ...st, title: e.target.value };
+                      setStages(next);
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">توضیحات راهنمای مرحله</label>
+                  <input
+                    type="text"
+                    value={st.description}
+                    onChange={(e) => {
+                      const next = [...stages];
+                      next[idx] = { ...st, description: e.target.value };
+                      setStages(next);
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                  <label className="text-xs font-medium text-slate-700">متن الگوی پیامک (SMS Template)</label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {SMS_VARIABLES.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => {
+                          const next = [...stages];
+                          next[idx] = { ...st, smsTemplate: `${st.smsTemplate} ${v}`.trim() };
+                          setStages(next);
+                        }}
+                        className="px-2 py-0.5 text-[11px] font-mono bg-slate-100 hover:bg-blue-50 text-slate-700 rounded cursor-pointer"
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <textarea
+                  rows={2}
+                  value={st.smsTemplate}
+                  onChange={(e) => {
+                    const next = [...stages];
+                    next[idx] = { ...st, smsTemplate: e.target.value };
+                    setStages(next);
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void handleSaveStage(st)}
+                  className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  ذخیره تنظیمات مرحله {toPersianDigits(st.stepNumber)}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* TAB 3: SMS Gateway & Logs */}
+      {activeTab === 'sms' && (
+        <div className="space-y-6">
+          <form onSubmit={handleSaveSmsSettings} className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-sm font-bold text-slate-900">تنظیمات درگاه پیامک</h2>
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smsSettings.isActive}
+                  onChange={(e) => setSmsSettings({ ...smsSettings, isActive: e.target.checked })}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>سرویس پیامک فعال باشد</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="sms-provider" className="block text-xs font-medium text-slate-700 mb-1">
+                  ارائه‌دهنده پیامک
+                </label>
+                <select
+                  id="sms-provider"
+                  value={smsSettings.provider}
+                  onChange={(e) =>
+                    setSmsSettings({ ...smsSettings, provider: e.target.value as SmsProvider })
+                  }
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="TEST">حالت آزمایشی / کنسول (Test/Console)</option>
+                  <option value="KAVENEGAR">کاوه‌نگار (Kavenegar)</option>
+                  <option value="MELIPAYAMAK">ملی‌پیامک (Melipayamak)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="sms-sender" className="block text-xs font-medium text-slate-700 mb-1">
+                  شماره خط ارسال‌کننده
+                </label>
+                <input
+                  id="sms-sender"
+                  type="text"
+                  dir="ltr"
+                  value={smsSettings.senderLine}
+                  onChange={(e) => setSmsSettings({ ...smsSettings, senderLine: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="sms-pattern" className="block text-xs font-medium text-slate-700 mb-1">
+                  کد الگو / پترن (Pattern Code)
+                </label>
+                <input
+                  id="sms-pattern"
+                  type="text"
+                  dir="ltr"
+                  value={smsSettings.patternCode}
+                  onChange={(e) => setSmsSettings({ ...smsSettings, patternCode: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="sms-username" className="block text-xs font-medium text-slate-700 mb-1">
+                  نام کاربری (برای ملی‌پیامک)
+                </label>
+                <input
+                  id="sms-username"
+                  type="text"
+                  dir="ltr"
+                  value={smsSettings.username}
+                  onChange={(e) => setSmsSettings({ ...smsSettings, username: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="sms-apikey" className="block text-xs font-medium text-slate-700 mb-1">
+                  کلید API یا رمز وب‌سرویس
+                </label>
+                <input
+                  id="sms-apikey"
+                  type="password"
+                  dir="ltr"
+                  value={smsSettings.apiKey}
+                  onChange={(e) => setSmsSettings({ ...smsSettings, apiKey: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                ذخیره تنظیمات درگاه
+              </button>
+            </div>
+          </form>
+
+          {/* SMS Logs Table */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <h2 className="text-sm font-bold text-slate-900">گزارش پیامک‌های ارسال‌شده</h2>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    aria-label="جستجو در گزارش پیامک‌ها"
+                    value={smsSearch}
+                    onChange={(e) => {
+                      setSmsSearch(e.target.value);
+                      void loadSms(e.target.value);
+                    }}
+                    placeholder="جستجوی شماره، نام یا متن..."
+                    className="pr-8 pl-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadSms(smsSearch)}
+                  className="px-3 py-1.5 text-xs bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                >
+                  بروزرسانی
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-right border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-3">گیرنده</th>
+                    <th className="py-2.5 px-3">موبایل</th>
+                    <th className="py-2.5 px-3">مرحله</th>
+                    <th className="py-2.5 px-3">متن پیامک</th>
+                    <th className="py-2.5 px-3">وضعیت</th>
+                    <th className="py-2.5 px-3">زمان</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {smsLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        هنوز پیامکی ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    smsLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-3 font-medium text-slate-900 whitespace-nowrap">
+                          {log.recipientName}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap" dir="ltr">
+                          {log.recipientMobile}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                          {log.stageKey}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 max-w-md">{log.message}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              log.status === 'FAILED'
+                                ? 'text-red-700'
+                                : log.status === 'SENT'
+                                  ? 'text-emerald-700'
+                                  : 'text-blue-700'
+                            }`}
+                          >
+                            {log.status === 'SENT_TEST'
+                              ? 'آزمایشی (ثبت‌شده)'
+                              : log.status === 'SENT'
+                                ? 'ارسال موفق'
+                                : 'خطا'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 tabular-nums text-slate-500 whitespace-nowrap">
+                          {formatJalaliDateTime(log.createdAt)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: Messenger Moderation */}
+      {activeTab === 'messenger' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateOfficialChannel}
+            className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-end gap-3"
+          >
+            <div className="flex-1">
+              <label htmlFor="official-channel-title" className="block text-xs font-medium text-slate-700 mb-1">
+                ایجاد کانال رسمی جدید (تمام کاربران عضو می‌شوند)
+              </label>
+              <input
+                id="official-channel-title"
+                type="text"
+                required
+                value={newChannelTitle}
+                onChange={(e) => setNewChannelTitle(e.target.value)}
+                placeholder="مثلاً: بخشنامه‌های انبار و فروش"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+            >
+              ایجاد کانال رسمی
+            </button>
+          </form>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="p-4 border-b border-slate-200 text-sm font-bold text-slate-900">
+                فهرست کانال‌ها و گروه‌های سازمان
+              </div>
+              <div className="divide-y divide-slate-100">
+                {adminConvs.map((c) => (
+                  <div key={c.id} className="p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 truncate">{c.title}</div>
+                      <div className="text-xs text-slate-500">
+                        {c.type === 'CHANNEL' ? 'کانال' : c.type === 'GROUP' ? 'گروه' : 'خصوصی'} ·{' '}
+                        {toPersianDigits(c.members.length)} عضو
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleInspectConv(c)}
+                        className="px-2.5 py-1 text-xs bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                      >
+                        مشاهده پیام‌ها
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteConv(c.id)}
+                        aria-label={`حذف ${c.title}`}
+                        className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="p-4 border-b border-slate-200 text-sm font-bold text-slate-900">
+                {selectedConvForMod
+                  ? `پیام‌های «${selectedConvForMod.title}»`
+                  : 'یک گفتگو را برای بررسی پیام‌ها انتخاب کنید'}
+              </div>
+              <div className="p-4 max-h-96 overflow-y-auto space-y-2.5">
+                {!selectedConvForMod ? (
+                  <div className="text-xs text-slate-400 text-center py-8">
+                    برای مشاهده یا حذف پیام‌ها، روی «مشاهده پیام‌ها» کلیک کنید.
+                  </div>
+                ) : convModMessages.length === 0 ? (
+                  <div className="text-xs text-slate-400 text-center py-8">پیامی وجود ندارد.</div>
+                ) : (
+                  convModMessages.map((m) => (
+                    <div
+                      key={m.id}
+                      className="p-3 border border-slate-200 rounded-lg flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900">
+                          {m.senderName}{' '}
+                          <span className="font-normal text-slate-400 tabular-nums">
+                            · {formatJalaliDateTime(m.createdAt)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 mt-1 break-words">{m.body}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMessage(m.id)}
+                        aria-label="حذف پیام"
+                        className="p-1.5 text-red-600 hover:bg-red-50 rounded shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* User Create/Edit Modal */}
+      {userModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingUser ? 'ویرایش کاربر' : 'افزودن کاربر جدید'}
+            className="w-full max-w-2xl max-h-[90vh] bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden"
+          >
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                {editingUser ? `ویرایش کاربر: ${editingUser.fullName}` : 'افزودن کاربر جدید'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setUserModalOpen(false)}
+                aria-label="بستن"
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveUser} className="p-6 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="u-fullname" className="block text-xs font-medium text-slate-700 mb-1">
+                    نام و نام خانوادگی
+                  </label>
+                  <input
+                    id="u-fullname"
+                    type="text"
+                    required
+                    value={formFullName}
+                    onChange={(e) => setFormFullName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="u-username" className="block text-xs font-medium text-slate-700 mb-1">
+                    نام کاربری
+                  </label>
+                  <input
+                    id="u-username"
+                    type="text"
+                    dir="ltr"
+                    required
+                    value={formUsername}
+                    onChange={(e) => setFormUsername(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="u-password" className="block text-xs font-medium text-slate-700 mb-1">
+                    {editingUser ? 'رمز عبور جدید (در صورت عدم تغییر خالی بگذارید)' : 'رمز عبور'}
+                  </label>
+                  <input
+                    id="u-password"
+                    type="password"
+                    dir="ltr"
+                    required={!editingUser}
+                    value={formPassword}
+                    onChange={(e) => setFormPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="u-mobile" className="block text-xs font-medium text-slate-700 mb-1">
+                    شماره موبایل
+                  </label>
+                  <input
+                    id="u-mobile"
+                    type="text"
+                    dir="ltr"
+                    required
+                    value={formMobile}
+                    onChange={(e) => setFormMobile(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="u-role" className="block text-xs font-medium text-slate-700 mb-1">
+                    نقش سازمانی
+                  </label>
+                  <select
+                    id="u-role"
+                    value={formRole}
+                    onChange={(e) => {
+                      const nextRole = e.target.value as UserRole;
+                      setFormRole(nextRole);
+                      if (!editingUser) {
+                        setFormDepartment(ROLE_LABELS_FA[nextRole]);
+                        setFormPerms(getDefaultPermissionsForRole(nextRole));
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {(Object.keys(ROLE_LABELS_FA) as UserRole[]).map((r) => (
+                      <option key={r} value={r}>
+                        {ROLE_LABELS_FA[r]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="u-dept" className="block text-xs font-medium text-slate-700 mb-1">
+                    واحد / دپارتمان
+                  </label>
+                  <input
+                    id="u-dept"
+                    type="text"
+                    required
+                    value={formDepartment}
+                    onChange={(e) => setFormDepartment(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formActive}
+                  onChange={(e) => setFormActive(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>حساب کاربری فعال باشد</span>
+              </label>
+
+              <div className="pt-2 border-t border-slate-200">
+                <div className="text-xs font-bold text-slate-900 mb-2.5">دسترسی‌های جزئی (Granular Permissions)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {PERMISSION_LABELS.map((p) => (
+                    <label
+                      key={p.key}
+                      className="flex items-center gap-2 p-2 border border-slate-200 rounded-lg text-xs text-slate-800 cursor-pointer hover:bg-slate-50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={formPerms[p.key]}
+                        onChange={(e) =>
+                          setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))
+                        }
+                        className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                      />
+                      <span>{p.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUserModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                >
+                  ذخیره کاربر
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

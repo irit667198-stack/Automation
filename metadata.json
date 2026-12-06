@@ -1,0 +1,6 @@
+{
+  "name": "سامانه اتوماسیون اداری و گردش کار فروش",
+  "description": "سامانه جامع اتوماسیون اداری، مدیریت داینامیک گردش کار پیش‌فاکتور تا انبار، ارسال پیامک و پیام‌رسان سازمانی لحظه‌ای",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

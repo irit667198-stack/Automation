@@ -1,0 +1,1572 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import {
+  DEFAULT_WORKFLOW_STAGES,
+  getDefaultPermissionsForRole,
+  type Conversation,
+  type ConversationMember,
+  type ConversationType,
+  type Message,
+  type Order,
+  type OrderAuditLog,
+  type OrderStatus,
+  type SmsLog,
+  type SmsSettings,
+  type UserPermissions,
+  type UserPublic,
+  type UserRole,
+  type WorkflowStageConfig,
+} from '../shared/workflow.ts';
+import { hashPassword } from './auth.ts';
+import { generateSampleProformaPdf } from './pdf.ts';
+
+const require = createRequire(import.meta.url);
+
+export interface UserRecord extends UserPublic {
+  passwordHash: string;
+}
+
+interface JsonDbState {
+  counters: {
+    userId: number;
+    orderId: number;
+    auditLogId: number;
+    smsLogId: number;
+    conversationId: number;
+    messageId: number;
+    invoiceSeq: number;
+  };
+  users: UserRecord[];
+  workflowStages: WorkflowStageConfig[];
+  smsSettings: SmsSettings;
+  smsLogs: SmsLog[];
+  orders: Order[];
+  orderAuditLogs: OrderAuditLog[];
+  conversations: {
+    id: number;
+    type: ConversationType;
+    title: string;
+    isOfficial: boolean;
+    createdById: number;
+    createdAt: string;
+    members: { userId: number; isChannelAdmin: boolean }[];
+    reads: Record<number, number>; // userId -> lastReadMessageId
+  }[];
+  messages: {
+    id: number;
+    conversationId: number;
+    senderId: number;
+    body: string;
+    attachmentUrl: string | null;
+    attachmentName: string | null;
+    attachmentType: string | null;
+    replyToId: number | null;
+    createdAt: string;
+  }[];
+}
+
+export interface DatabaseStore {
+  engine: 'sqlite' | 'json';
+  getUserById(id: number): UserPublic | null;
+  getUserAuthByUsername(username: string): UserRecord | null;
+  listUsers(): UserPublic[];
+  listDispatchers(): UserPublic[];
+  listUsersByPermission(perm: keyof UserPermissions): UserPublic[];
+  createUser(input: {
+    fullName: string;
+    username: string;
+    password: string;
+    mobile: string;
+    role: UserRole;
+    department: string;
+    isActive: boolean;
+    permissions: UserPermissions;
+  }): UserPublic;
+  updateUser(
+    id: number,
+    input: {
+      fullName: string;
+      username: string;
+      password?: string;
+      mobile: string;
+      role: UserRole;
+      department: string;
+      isActive: boolean;
+      permissions: UserPermissions;
+    },
+  ): UserPublic | null;
+  deleteUser(id: number): boolean;
+
+  listWorkflowStages(): WorkflowStageConfig[];
+  getWorkflowStage(stepKey: string): WorkflowStageConfig | null;
+  updateWorkflowStage(
+    stepKey: string,
+    patch: Pick<WorkflowStageConfig, 'title' | 'description' | 'smsEnabled' | 'smsTemplate'>,
+  ): WorkflowStageConfig | null;
+
+  getSmsSettings(): SmsSettings;
+  updateSmsSettings(settings: SmsSettings): SmsSettings;
+  createSmsLog(entry: Omit<SmsLog, 'id' | 'createdAt'>): SmsLog;
+  listSmsLogs(search?: string): SmsLog[];
+
+  listOrders(): Order[];
+  getOrderById(id: number): Order | null;
+  getOrderByToken(token: string): Order | null;
+  createOrder(input: {
+    customerName: string;
+    customerMobile: string;
+    description: string;
+    totalAmount: number;
+    proformaPdfUrl: string;
+    createdById: number;
+    createdByName: string;
+    actorRole: string;
+  }): Order;
+  updateOrder(
+    id: number,
+    patch: Partial<Omit<Order, 'id' | 'orderCode' | 'createdAt' | 'auditLogs'>>,
+    auditEntry?: Omit<OrderAuditLog, 'id' | 'orderId' | 'createdAt'>,
+  ): Order | null;
+  nextInvoiceNumber(): string;
+
+  listConversationsForUser(userId: number): Conversation[];
+  listAllConversationsAdmin(): Conversation[];
+  getConversationById(convId: number, forUserId?: number): Conversation | null;
+  findOrCreateDm(userIdA: number, userIdB: number): Conversation;
+  createGroupOrChannel(input: {
+    type: 'GROUP' | 'CHANNEL';
+    title: string;
+    isOfficial: boolean;
+    createdById: number;
+    memberIds: number[];
+    adminIds?: number[];
+  }): Conversation;
+  updateConversationMembers(convId: number, memberIds: number[], adminIds?: number[]): Conversation | null;
+  deleteConversation(convId: number): boolean;
+  listMessages(convId: number): Message[];
+  getMessageById(msgId: number): Message | null;
+  createMessage(input: {
+    conversationId: number;
+    senderId: number;
+    body: string;
+    attachmentUrl?: string | null;
+    attachmentName?: string | null;
+    attachmentType?: string | null;
+    replyToId?: number | null;
+  }): Message;
+  deleteMessage(msgId: number): { deleted: boolean; conversationId: number | null };
+  markConversationRead(convId: number, userId: number): void;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function sanitizeUser(row: UserRecord): UserPublic {
+  const { passwordHash: _ignored, ...rest } = row;
+  return rest;
+}
+
+export async function initializeDatabase(dataDir: string, uploadsDir: string): Promise<DatabaseStore> {
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
+  // Attempt SQLite via better-sqlite3 first
+  try {
+    const BetterSqlite3 = require('better-sqlite3');
+    const sqlitePath = path.join(dataDir, 'app.db');
+    const db = new BetterSqlite3(sqlitePath);
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
+    const store = createSqliteStore(db);
+    await seedInitialData(store, uploadsDir);
+    console.log(`[DB] Initialized SQLite database at ${sqlitePath}`);
+    return store;
+  } catch (err) {
+    console.warn('[DB] better-sqlite3 unavailable, falling back to persistent JSON DB:', (err as Error).message);
+    const jsonPath = path.join(dataDir, 'db.json');
+    const store = createJsonStore(jsonPath);
+    await seedInitialData(store, uploadsDir);
+    console.log(`[DB] Initialized JSON database at ${jsonPath}`);
+    return store;
+  }
+}
+
+async function seedInitialData(store: DatabaseStore, uploadsDir: string): Promise<void> {
+  const existingUsers = store.listUsers();
+  if (existingUsers.length > 0) return;
+
+  const admin = store.createUser({
+    fullName: 'مدیر کل سامانه',
+    username: 'admin',
+    password: 'admin123',
+    mobile: '09120000000',
+    role: 'ADMIN',
+    department: 'مدیریت فناوری و سیستم',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('ADMIN'),
+  });
+
+  const salesRep = store.createUser({
+    fullName: 'سارا احمدی',
+    username: 'sales1',
+    password: '123456',
+    mobile: '09120000001',
+    role: 'SALES_REP',
+    department: 'واحد فروش',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('SALES_REP'),
+  });
+
+  store.createUser({
+    fullName: 'رضا کریمی',
+    username: 'manager1',
+    password: '123456',
+    mobile: '09120000002',
+    role: 'SALES_MANAGER',
+    department: 'مدیریت فروش',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('SALES_MANAGER'),
+  });
+
+  store.createUser({
+    fullName: 'مریم حسینی',
+    username: 'finance1',
+    password: '123456',
+    mobile: '09120000003',
+    role: 'FINANCE',
+    department: 'واحد مالی و حسابداری',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('FINANCE'),
+  });
+
+  const dispatcher = store.createUser({
+    fullName: 'امیرحسین مرادی',
+    username: 'dispatcher1',
+    password: '123456',
+    mobile: '09120000004',
+    role: 'DISPATCHER',
+    department: 'هماهنگی ارسال انبار',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('DISPATCHER'),
+  });
+
+  const warehouse = store.createUser({
+    fullName: 'حسین رضایی',
+    username: 'warehouse1',
+    password: '123456',
+    mobile: '09120000005',
+    role: 'WAREHOUSE',
+    department: 'واحد انبار و لجستیک',
+    isActive: true,
+    permissions: getDefaultPermissionsForRole('WAREHOUSE'),
+  });
+
+  const allUserIds = store.listUsers().map((u) => u.id);
+
+  // Seed official announcement channel
+  const officialChannel = store.createGroupOrChannel({
+    type: 'CHANNEL',
+    title: 'اطلاعیه‌ها',
+    isOfficial: true,
+    createdById: admin.id,
+    memberIds: allUserIds,
+    adminIds: [admin.id],
+  });
+
+  store.createMessage({
+    conversationId: officialChannel.id,
+    senderId: admin.id,
+    body: 'به سامانه یکپارچه اتوماسیون اداری و پیام‌رسان سازمانی خوش آمدید. اطلاعیه‌های رسمی شرکت و بخشنامه‌های فروش و انبار در این کانال منتشر می‌شود.',
+  });
+
+  // Seed a Sales-Warehouse team group
+  const opsGroup = store.createGroupOrChannel({
+    type: 'GROUP',
+    title: 'هماهنگی فروش و انبار',
+    isOfficial: false,
+    createdById: salesRep.id,
+    memberIds: [admin.id, salesRep.id, dispatcher.id, warehouse.id],
+    adminIds: [admin.id, salesRep.id],
+  });
+
+  store.createMessage({
+    conversationId: opsGroup.id,
+    senderId: salesRep.id,
+    body: 'سلام همکاران گرامی، پیش‌فاکتورهای تاییدشده مشتری از امروز به‌صورت خودکار با امضای دیجیتال ثبت می‌شوند.',
+  });
+
+  // Generate 2 sample PDFs and seed 2 realistic orders
+  const samplePdf1Name = 'sample-proforma-1001.pdf';
+  const samplePdf2Name = 'sample-invoice-1002.pdf';
+  await generateSampleProformaPdf(path.join(uploadsDir, samplePdf1Name), {
+    orderCode: 'ORD-1405-1001',
+    totalAmount: 145000000,
+    customerRef: 'Pars Industrial Co',
+  });
+  await generateSampleProformaPdf(path.join(uploadsDir, samplePdf2Name), {
+    orderCode: 'ORD-1405-1002',
+    invoiceNumber: 'INV-1405-1001',
+    totalAmount: 82500000,
+    customerRef: 'Tehran Tech Group',
+  });
+
+  store.createOrder({
+    customerName: 'شرکت صنایع فلزی پارس',
+    customerMobile: '09123456789',
+    description: 'تامین ۲۰ عدد شیر برقی صنعتی و متعلقات تابلو برق طبق پیش‌فاکتور پیوست',
+    totalAmount: 145000000,
+    proformaPdfUrl: `/uploads/${samplePdf1Name}`,
+    createdById: salesRep.id,
+    createdByName: salesRep.fullName,
+    actorRole: 'کارشناس فروش',
+  });
+
+  const order2 = store.createOrder({
+    customerName: 'گروه مهندسی نوین تهران',
+    customerMobile: '09129876543',
+    description: 'پکیج تجهیزات شبکه و سرور رک‌مونت به همراه گارانتی ۲۴ ماهه',
+    totalAmount: 82500000,
+    proformaPdfUrl: `/uploads/${samplePdf2Name}`,
+    createdById: salesRep.id,
+    createdByName: salesRep.fullName,
+    actorRole: 'کارشناس فروش',
+  });
+
+  const invNo = store.nextInvoiceNumber();
+  store.updateOrder(
+    order2.id,
+    {
+      status: 'READY_FOR_CUSTOMER',
+      paymentType: 'CHECK',
+      paymentNotes: 'چک صیادی بنفش شماره ۴۴۸۲۹۱ سررسید ۱۴۰۵/۰۴/۱۵',
+      salesRepConfirmed: true,
+      invoiceNumber: invNo,
+      finalInvoicePdfUrl: `/uploads/${samplePdf2Name}`,
+    },
+    {
+      userId: admin.id,
+      actorName: 'رضا کریمی',
+      actorRole: 'مدیر فروش',
+      action: 'تایید نهایی و صدور فاکتور',
+      fromStatus: 'PENDING_FINAL_SALES_MANAGER',
+      toStatus: 'READY_FOR_CUSTOMER',
+      notes: `فاکتور رسمی ${invNo} صادر و آماده امضای مشتری شد.`,
+    },
+  );
+}
+
+// ==========================================
+// SQLite Store Implementation
+// ==========================================
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function createSqliteStore(db: any): DatabaseStore {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      mobile TEXT NOT NULL,
+      role TEXT NOT NULL,
+      department TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      permissions_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_stages (
+      step_key TEXT PRIMARY KEY,
+      step_number INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      sms_enabled INTEGER NOT NULL DEFAULT 1,
+      sms_template TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sms_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      provider TEXT NOT NULL DEFAULT 'TEST',
+      api_key TEXT NOT NULL DEFAULT '',
+      username TEXT NOT NULL DEFAULT '',
+      sender_line TEXT NOT NULL DEFAULT '',
+      pattern_code TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS sms_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER,
+      stage_key TEXT NOT NULL,
+      recipient_mobile TEXT NOT NULL,
+      recipient_name TEXT NOT NULL,
+      message TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      status TEXT NOT NULL,
+      provider_response TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sequences (
+      name TEXT PRIMARY KEY,
+      val INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_code TEXT NOT NULL UNIQUE,
+      invoice_number TEXT,
+      customer_name TEXT NOT NULL,
+      customer_mobile TEXT NOT NULL,
+      description TEXT NOT NULL,
+      total_amount REAL NOT NULL,
+      proforma_pdf_url TEXT NOT NULL,
+      final_invoice_pdf_url TEXT,
+      status TEXT NOT NULL,
+      payment_type TEXT,
+      payment_notes TEXT,
+      sales_rep_confirmed INTEGER NOT NULL DEFAULT 0,
+      public_token TEXT NOT NULL UNIQUE,
+      customer_signature_url TEXT,
+      customer_signed_at TEXT,
+      customer_signed_ip TEXT,
+      fulfillment_type TEXT,
+      fulfillment_notes TEXT,
+      created_by_id INTEGER NOT NULL,
+      created_by_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS order_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL,
+      user_id INTEGER,
+      actor_name TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      action TEXT NOT NULL,
+      from_status TEXT,
+      to_status TEXT NOT NULL,
+      notes TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      is_official INTEGER NOT NULL DEFAULT 0,
+      created_by_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversation_members (
+      conversation_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      is_channel_admin INTEGER NOT NULL DEFAULT 0,
+      last_read_message_id INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (conversation_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER NOT NULL,
+      sender_id INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      attachment_url TEXT,
+      attachment_name TEXT,
+      attachment_type TEXT,
+      reply_to_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // Ensure default workflow stages, sms_settings, and sequences exist
+  const stageCount = db.prepare('SELECT COUNT(*) as c FROM workflow_stages').get().c;
+  if (stageCount === 0) {
+    const insertStage = db.prepare(
+      'INSERT INTO workflow_stages (step_key, step_number, title, description, sms_enabled, sms_template) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    for (const s of DEFAULT_WORKFLOW_STAGES) {
+      insertStage.run(s.stepKey, s.stepNumber, s.title, s.description, s.smsEnabled ? 1 : 0, s.smsTemplate);
+    }
+  }
+
+  const smsRow = db.prepare('SELECT id FROM sms_settings WHERE id = 1').get();
+  if (!smsRow) {
+    db.prepare(
+      "INSERT INTO sms_settings (id, is_active, provider, api_key, username, sender_line, pattern_code) VALUES (1, 1, 'TEST', '', '', '10004346', '')",
+    ).run();
+  }
+
+  const seqRow = db.prepare("SELECT val FROM sequences WHERE name = 'invoice_seq'").get();
+  if (!seqRow) {
+    db.prepare("INSERT INTO sequences (name, val) VALUES ('invoice_seq', 1000)").run();
+  }
+  const orderSeqRow = db.prepare("SELECT val FROM sequences WHERE name = 'order_seq'").get();
+  if (!orderSeqRow) {
+    db.prepare("INSERT INTO sequences (name, val) VALUES ('order_seq', 1000)").run();
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function mapUser(row: any): UserRecord {
+    return {
+      id: row.id,
+      fullName: row.full_name,
+      username: row.username,
+      passwordHash: row.password_hash,
+      mobile: row.mobile,
+      role: row.role as UserRole,
+      department: row.department,
+      isActive: Boolean(row.is_active),
+      permissions: JSON.parse(row.permissions_json) as UserPermissions,
+      createdAt: row.created_at,
+    };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function mapOrder(row: any, includeLogs = true): Order {
+    const order: Order = {
+      id: row.id,
+      orderCode: row.order_code,
+      invoiceNumber: row.invoice_number,
+      customerName: row.customer_name,
+      customerMobile: row.customer_mobile,
+      description: row.description,
+      totalAmount: Number(row.total_amount),
+      proformaPdfUrl: row.proforma_pdf_url,
+      finalInvoicePdfUrl: row.final_invoice_pdf_url,
+      status: row.status as OrderStatus,
+      paymentType: row.payment_type,
+      paymentNotes: row.payment_notes,
+      salesRepConfirmed: Boolean(row.sales_rep_confirmed),
+      publicToken: row.public_token,
+      customerSignatureUrl: row.customer_signature_url,
+      customerSignedAt: row.customer_signed_at,
+      customerSignedIp: row.customer_signed_ip,
+      fulfillmentType: row.fulfillment_type,
+      fulfillmentNotes: row.fulfillment_notes,
+      createdById: row.created_by_id,
+      createdByName: row.created_by_name,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+    if (includeLogs) {
+      const logs = db
+        .prepare('SELECT * FROM order_audit_logs WHERE order_id = ? ORDER BY id ASC')
+        .all(row.id)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .map((l: any) => ({
+          id: l.id,
+          orderId: l.order_id,
+          userId: l.user_id,
+          actorName: l.actor_name,
+          actorRole: l.actor_role,
+          action: l.action,
+          fromStatus: l.from_status,
+          toStatus: l.to_status,
+          notes: l.notes,
+          createdAt: l.created_at,
+        }));
+      order.auditLogs = logs;
+    }
+    return order;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function mapMessage(row: any): Message {
+    const sender = db.prepare('SELECT full_name, department FROM users WHERE id = ?').get(row.sender_id);
+    let replyToSenderName: string | null = null;
+    let replyToBody: string | null = null;
+    if (row.reply_to_id) {
+      const parent = db.prepare('SELECT sender_id, body FROM messages WHERE id = ?').get(row.reply_to_id);
+      if (parent) {
+        const parentSender = db.prepare('SELECT full_name FROM users WHERE id = ?').get(parent.sender_id);
+        replyToSenderName = parentSender?.full_name ?? 'کاربر';
+        replyToBody = parent.body;
+      }
+    }
+    return {
+      id: row.id,
+      conversationId: row.conversation_id,
+      senderId: row.sender_id,
+      senderName: sender?.full_name ?? 'کاربر حذف‌شده',
+      senderDepartment: sender?.department ?? '',
+      body: row.body,
+      attachmentUrl: row.attachment_url,
+      attachmentName: row.attachment_name,
+      attachmentType: row.attachment_type,
+      replyToId: row.reply_to_id,
+      replyToSenderName,
+      replyToBody,
+      createdAt: row.created_at,
+    };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function mapConversation(row: any, forUserId?: number): Conversation {
+    const memberRows = db
+      .prepare(
+        `SELECT cm.user_id, cm.is_channel_admin, cm.last_read_message_id, u.full_name, u.username, u.department
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ?`,
+      )
+      .all(row.id);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const members: ConversationMember[] = memberRows.map((m: any) => ({
+      userId: m.user_id,
+      fullName: m.full_name,
+      username: m.username,
+      department: m.department,
+      isChannelAdmin: Boolean(m.is_channel_admin),
+    }));
+
+    const lastMsgRow = db
+      .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1')
+      .get(row.id);
+
+    let unreadCount = 0;
+    if (forUserId !== undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const myMember = memberRows.find((m: any) => m.user_id === forUserId);
+      const lastReadId = myMember?.last_read_message_id ?? 0;
+      const countRow = db
+        .prepare(
+          'SELECT COUNT(*) as c FROM messages WHERE conversation_id = ? AND id > ? AND sender_id != ?',
+        )
+        .get(row.id, lastReadId, forUserId);
+      unreadCount = countRow?.c ?? 0;
+    }
+
+    let computedTitle = row.title;
+    if (row.type === 'DM' && forUserId !== undefined) {
+      const other = members.find((m) => m.userId !== forUserId);
+      if (other) computedTitle = other.fullName;
+    }
+
+    return {
+      id: row.id,
+      type: row.type as ConversationType,
+      title: computedTitle,
+      isOfficial: Boolean(row.is_official),
+      createdById: row.created_by_id,
+      createdAt: row.created_at,
+      members,
+      lastMessage: lastMsgRow ? mapMessage(lastMsgRow) : null,
+      unreadCount,
+    };
+  }
+
+  return {
+    engine: 'sqlite',
+    getUserById(id) {
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+      return row ? sanitizeUser(mapUser(row)) : null;
+    },
+    getUserAuthByUsername(username) {
+      const row = db.prepare('SELECT * FROM users WHERE lower(username) = lower(?)').get(username.trim());
+      return row ? mapUser(row) : null;
+    },
+    listUsers() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return db.prepare('SELECT * FROM users ORDER BY id ASC').all().map((r: any) => sanitizeUser(mapUser(r)));
+    },
+    listDispatchers() {
+      return this.listUsers().filter((u) => u.isActive && u.permissions.warehouseDispatch);
+    },
+    listUsersByPermission(perm) {
+      return this.listUsers().filter((u) => u.isActive && (u.permissions[perm] || u.role === 'ADMIN'));
+    },
+    createUser(input) {
+      const createdAt = nowIso();
+      const passwordHash = hashPassword(input.password);
+      const info = db
+        .prepare(
+          `INSERT INTO users (full_name, username, password_hash, mobile, role, department, is_active, permissions_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.fullName,
+          input.username.trim(),
+          passwordHash,
+          input.mobile.trim(),
+          input.role,
+          input.department,
+          input.isActive ? 1 : 0,
+          JSON.stringify(input.permissions),
+          createdAt,
+        );
+      return this.getUserById(Number(info.lastInsertRowid))!;
+    },
+    updateUser(id, input) {
+      const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+      if (!existing) return null;
+      const passwordHash = input.password && input.password.trim().length > 0
+        ? hashPassword(input.password.trim())
+        : existing.password_hash;
+      db.prepare(
+        `UPDATE users SET full_name = ?, username = ?, password_hash = ?, mobile = ?, role = ?, department = ?, is_active = ?, permissions_json = ?
+         WHERE id = ?`,
+      ).run(
+        input.fullName,
+        input.username.trim(),
+        passwordHash,
+        input.mobile.trim(),
+        input.role,
+        input.department,
+        input.isActive ? 1 : 0,
+        JSON.stringify(input.permissions),
+        id,
+      );
+      return this.getUserById(id);
+    },
+    deleteUser(id) {
+      const res = db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      return res.changes > 0;
+    },
+
+    listWorkflowStages() {
+      return db
+        .prepare('SELECT * FROM workflow_stages ORDER BY step_number ASC')
+        .all()
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .map((r: any) => ({
+          stepKey: r.step_key,
+          stepNumber: r.step_number,
+          title: r.title,
+          description: r.description,
+          smsEnabled: Boolean(r.sms_enabled),
+          smsTemplate: r.sms_template,
+        }));
+    },
+    getWorkflowStage(stepKey) {
+      const r = db.prepare('SELECT * FROM workflow_stages WHERE step_key = ?').get(stepKey);
+      if (!r) return null;
+      return {
+        stepKey: r.step_key,
+        stepNumber: r.step_number,
+        title: r.title,
+        description: r.description,
+        smsEnabled: Boolean(r.sms_enabled),
+        smsTemplate: r.sms_template,
+      };
+    },
+    updateWorkflowStage(stepKey, patch) {
+      const res = db
+        .prepare(
+          'UPDATE workflow_stages SET title = ?, description = ?, sms_enabled = ?, sms_template = ? WHERE step_key = ?',
+        )
+        .run(patch.title, patch.description, patch.smsEnabled ? 1 : 0, patch.smsTemplate, stepKey);
+      if (res.changes === 0) return null;
+      return this.getWorkflowStage(stepKey);
+    },
+
+    getSmsSettings() {
+      const r = db.prepare('SELECT * FROM sms_settings WHERE id = 1').get();
+      return {
+        isActive: Boolean(r.is_active),
+        provider: r.provider,
+        apiKey: r.api_key,
+        username: r.username,
+        senderLine: r.sender_line,
+        patternCode: r.pattern_code,
+      };
+    },
+    updateSmsSettings(settings) {
+      db.prepare(
+        'UPDATE sms_settings SET is_active = ?, provider = ?, api_key = ?, username = ?, sender_line = ?, pattern_code = ? WHERE id = 1',
+      ).run(
+        settings.isActive ? 1 : 0,
+        settings.provider,
+        settings.apiKey,
+        settings.username,
+        settings.senderLine,
+        settings.patternCode,
+      );
+      return this.getSmsSettings();
+    },
+    createSmsLog(entry) {
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO sms_logs (order_id, stage_key, recipient_mobile, recipient_name, message, provider, status, provider_response, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          entry.orderId,
+          entry.stageKey,
+          entry.recipientMobile,
+          entry.recipientName,
+          entry.message,
+          entry.provider,
+          entry.status,
+          entry.providerResponse,
+          createdAt,
+        );
+      return {
+        id: Number(info.lastInsertRowid),
+        ...entry,
+        createdAt,
+      };
+    },
+    listSmsLogs(search) {
+      const q = search?.trim();
+      const rows = q
+        ? db
+            .prepare(
+              `SELECT * FROM sms_logs
+               WHERE recipient_mobile LIKE ? OR recipient_name LIKE ? OR message LIKE ? OR stage_key LIKE ?
+               ORDER BY id DESC LIMIT 200`,
+            )
+            .all(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
+        : db.prepare('SELECT * FROM sms_logs ORDER BY id DESC LIMIT 200').all();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => ({
+        id: r.id,
+        orderId: r.order_id,
+        stageKey: r.stage_key,
+        recipientMobile: r.recipient_mobile,
+        recipientName: r.recipient_name,
+        message: r.message,
+        provider: r.provider,
+        status: r.status,
+        providerResponse: r.provider_response,
+        createdAt: r.created_at,
+      }));
+    },
+
+    listOrders() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return db.prepare('SELECT * FROM orders ORDER BY id DESC').all().map((r: any) => mapOrder(r, true));
+    },
+    getOrderById(id) {
+      const r = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+      return r ? mapOrder(r, true) : null;
+    },
+    getOrderByToken(token) {
+      const r = db.prepare('SELECT * FROM orders WHERE public_token = ?').get(token);
+      return r ? mapOrder(r, true) : null;
+    },
+    createOrder(input) {
+      db.prepare("UPDATE sequences SET val = val + 1 WHERE name = 'order_seq'").run();
+      const seqVal = db.prepare("SELECT val FROM sequences WHERE name = 'order_seq'").get().val;
+      const orderCode = `ORD-1405-${seqVal}`;
+      const publicToken = crypto.randomBytes(18).toString('hex');
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO orders (
+            order_code, invoice_number, customer_name, customer_mobile, description, total_amount,
+            proforma_pdf_url, final_invoice_pdf_url, status, payment_type, payment_notes,
+            sales_rep_confirmed, public_token, customer_signature_url, customer_signed_at, customer_signed_ip,
+            fulfillment_type, fulfillment_notes, created_by_id, created_by_name, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, NULL, 'PENDING_SALES_MANAGER_PROFORMA', NULL, NULL, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+        )
+        .run(
+          orderCode,
+          input.customerName,
+          input.customerMobile,
+          input.description,
+          input.totalAmount,
+          input.proformaPdfUrl,
+          publicToken,
+          input.createdById,
+          input.createdByName,
+          createdAt,
+          createdAt,
+        );
+      const orderId = Number(info.lastInsertRowid);
+      db.prepare(
+        `INSERT INTO order_audit_logs (order_id, user_id, actor_name, actor_role, action, from_status, to_status, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'PENDING_SALES_MANAGER_PROFORMA', ?, ?)`,
+      ).run(
+        orderId,
+        input.createdById,
+        input.createdByName,
+        input.actorRole,
+        'ثبت پیش‌فاکتور جدید',
+        'پیش‌فاکتور ثبت و جهت بررسی به مدیر فروش ارسال شد.',
+        createdAt,
+      );
+      return this.getOrderById(orderId)!;
+    },
+    updateOrder(id, patch, auditEntry) {
+      const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+      if (!existing) return null;
+      const updatedAt = nowIso();
+      const next = {
+        invoice_number: patch.invoiceNumber !== undefined ? patch.invoiceNumber : existing.invoice_number,
+        customer_name: patch.customerName !== undefined ? patch.customerName : existing.customer_name,
+        customer_mobile: patch.customerMobile !== undefined ? patch.customerMobile : existing.customer_mobile,
+        description: patch.description !== undefined ? patch.description : existing.description,
+        total_amount: patch.totalAmount !== undefined ? patch.totalAmount : existing.total_amount,
+        proforma_pdf_url: patch.proformaPdfUrl !== undefined ? patch.proformaPdfUrl : existing.proforma_pdf_url,
+        final_invoice_pdf_url:
+          patch.finalInvoicePdfUrl !== undefined ? patch.finalInvoicePdfUrl : existing.final_invoice_pdf_url,
+        status: patch.status !== undefined ? patch.status : existing.status,
+        payment_type: patch.paymentType !== undefined ? patch.paymentType : existing.payment_type,
+        payment_notes: patch.paymentNotes !== undefined ? patch.paymentNotes : existing.payment_notes,
+        sales_rep_confirmed:
+          patch.salesRepConfirmed !== undefined ? (patch.salesRepConfirmed ? 1 : 0) : existing.sales_rep_confirmed,
+        customer_signature_url:
+          patch.customerSignatureUrl !== undefined ? patch.customerSignatureUrl : existing.customer_signature_url,
+        customer_signed_at:
+          patch.customerSignedAt !== undefined ? patch.customerSignedAt : existing.customer_signed_at,
+        customer_signed_ip:
+          patch.customerSignedIp !== undefined ? patch.customerSignedIp : existing.customer_signed_ip,
+        fulfillment_type:
+          patch.fulfillmentType !== undefined ? patch.fulfillmentType : existing.fulfillment_type,
+        fulfillment_notes:
+          patch.fulfillmentNotes !== undefined ? patch.fulfillmentNotes : existing.fulfillment_notes,
+      };
+      db.prepare(
+        `UPDATE orders SET
+          invoice_number = ?, customer_name = ?, customer_mobile = ?, description = ?, total_amount = ?,
+          proforma_pdf_url = ?, final_invoice_pdf_url = ?, status = ?, payment_type = ?, payment_notes = ?,
+          sales_rep_confirmed = ?, customer_signature_url = ?, customer_signed_at = ?, customer_signed_ip = ?,
+          fulfillment_type = ?, fulfillment_notes = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        next.invoice_number,
+        next.customer_name,
+        next.customer_mobile,
+        next.description,
+        next.total_amount,
+        next.proforma_pdf_url,
+        next.final_invoice_pdf_url,
+        next.status,
+        next.payment_type,
+        next.payment_notes,
+        next.sales_rep_confirmed,
+        next.customer_signature_url,
+        next.customer_signed_at,
+        next.customer_signed_ip,
+        next.fulfillment_type,
+        next.fulfillment_notes,
+        updatedAt,
+        id,
+      );
+
+      if (auditEntry) {
+        db.prepare(
+          `INSERT INTO order_audit_logs (order_id, user_id, actor_name, actor_role, action, from_status, to_status, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          auditEntry.userId,
+          auditEntry.actorName,
+          auditEntry.actorRole,
+          auditEntry.action,
+          auditEntry.fromStatus,
+          auditEntry.toStatus,
+          auditEntry.notes,
+          updatedAt,
+        );
+      }
+
+      return this.getOrderById(id);
+    },
+    nextInvoiceNumber() {
+      db.prepare("UPDATE sequences SET val = val + 1 WHERE name = 'invoice_seq'").run();
+      const val = db.prepare("SELECT val FROM sequences WHERE name = 'invoice_seq'").get().val;
+      return `INV-1405-${val}`;
+    },
+
+    listConversationsForUser(userId) {
+      const rows = db
+        .prepare(
+          `SELECT c.* FROM conversations c
+           JOIN conversation_members cm ON cm.conversation_id = c.id
+           WHERE cm.user_id = ?
+           ORDER BY c.is_official DESC, c.id ASC`,
+        )
+        .all(userId);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => mapConversation(r, userId));
+    },
+    listAllConversationsAdmin() {
+      const rows = db.prepare('SELECT * FROM conversations ORDER BY is_official DESC, id ASC').all();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => mapConversation(r));
+    },
+    getConversationById(convId, forUserId) {
+      const r = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
+      return r ? mapConversation(r, forUserId) : null;
+    },
+    findOrCreateDm(userIdA, userIdB) {
+      const existing = db
+        .prepare(
+          `SELECT c.* FROM conversations c
+           WHERE c.type = 'DM'
+             AND EXISTS (SELECT 1 FROM conversation_members m1 WHERE m1.conversation_id = c.id AND m1.user_id = ?)
+             AND EXISTS (SELECT 1 FROM conversation_members m2 WHERE m2.conversation_id = c.id AND m2.user_id = ?)
+             AND (SELECT COUNT(*) FROM conversation_members m3 WHERE m3.conversation_id = c.id) = 2
+           LIMIT 1`,
+        )
+        .get(userIdA, userIdB);
+      if (existing) {
+        return mapConversation(existing, userIdA);
+      }
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          "INSERT INTO conversations (type, title, is_official, created_by_id, created_at) VALUES ('DM', 'گفتگوی خصوصی', 0, ?, ?)",
+        )
+        .run(userIdA, createdAt);
+      const convId = Number(info.lastInsertRowid);
+      const insertMember = db.prepare(
+        'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, is_channel_admin, last_read_message_id) VALUES (?, ?, 0, 0)',
+      );
+      insertMember.run(convId, userIdA);
+      insertMember.run(convId, userIdB);
+      return this.getConversationById(convId, userIdA)!;
+    },
+    createGroupOrChannel(input) {
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          'INSERT INTO conversations (type, title, is_official, created_by_id, created_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(input.type, input.title, input.isOfficial ? 1 : 0, input.createdById, createdAt);
+      const convId = Number(info.lastInsertRowid);
+      const uniqueMembers = Array.from(new Set([input.createdById, ...input.memberIds]));
+      const adminSet = new Set([input.createdById, ...(input.adminIds ?? [])]);
+      const insertMember = db.prepare(
+        'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, is_channel_admin, last_read_message_id) VALUES (?, ?, ?, 0)',
+      );
+      for (const uid of uniqueMembers) {
+        insertMember.run(convId, uid, adminSet.has(uid) ? 1 : 0);
+      }
+      return this.getConversationById(convId, input.createdById)!;
+    },
+    updateConversationMembers(convId, memberIds, adminIds) {
+      const existing = db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
+      if (!existing) return null;
+      const existingMembers = db
+        .prepare('SELECT user_id, is_channel_admin, last_read_message_id FROM conversation_members WHERE conversation_id = ?')
+        .all(convId);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const readMap = new Map<number, number>(existingMembers.map((m: any) => [m.user_id, m.last_read_message_id]));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const oldAdminSet = new Set(existingMembers.filter((m: any) => m.is_channel_admin).map((m: any) => m.user_id));
+      const nextAdminSet = adminIds ? new Set(adminIds) : oldAdminSet;
+
+      db.prepare('DELETE FROM conversation_members WHERE conversation_id = ?').run(convId);
+      const insertMember = db.prepare(
+        'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, is_channel_admin, last_read_message_id) VALUES (?, ?, ?, ?)',
+      );
+      for (const uid of Array.from(new Set(memberIds))) {
+        insertMember.run(convId, uid, nextAdminSet.has(uid) ? 1 : 0, readMap.get(uid) ?? 0);
+      }
+      return this.getConversationById(convId);
+    },
+    deleteConversation(convId) {
+      db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(convId);
+      db.prepare('DELETE FROM conversation_members WHERE conversation_id = ?').run(convId);
+      const res = db.prepare('DELETE FROM conversations WHERE id = ?').run(convId);
+      return res.changes > 0;
+    },
+    listMessages(convId) {
+      return db
+        .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY id ASC')
+        .all(convId)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .map((r: any) => mapMessage(r));
+    },
+    getMessageById(msgId) {
+      const r = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
+      return r ? mapMessage(r) : null;
+    },
+    createMessage(input) {
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO messages (conversation_id, sender_id, body, attachment_url, attachment_name, attachment_type, reply_to_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.conversationId,
+          input.senderId,
+          input.body,
+          input.attachmentUrl ?? null,
+          input.attachmentName ?? null,
+          input.attachmentType ?? null,
+          input.replyToId ?? null,
+          createdAt,
+        );
+      const msgId = Number(info.lastInsertRowid);
+      // Sender automatically reads up to their own message
+      db.prepare(
+        'UPDATE conversation_members SET last_read_message_id = MAX(last_read_message_id, ?) WHERE conversation_id = ? AND user_id = ?',
+      ).run(msgId, input.conversationId, input.senderId);
+      return this.getMessageById(msgId)!;
+    },
+    deleteMessage(msgId) {
+      const row = db.prepare('SELECT conversation_id FROM messages WHERE id = ?').get(msgId);
+      if (!row) return { deleted: false, conversationId: null };
+      db.prepare('DELETE FROM messages WHERE id = ?').run(msgId);
+      return { deleted: true, conversationId: row.conversation_id };
+    },
+    markConversationRead(convId, userId) {
+      const last = db
+        .prepare('SELECT MAX(id) as maxId FROM messages WHERE conversation_id = ?')
+        .get(convId);
+      const maxId = last?.maxId ?? 0;
+      db.prepare(
+        'UPDATE conversation_members SET last_read_message_id = MAX(last_read_message_id, ?) WHERE conversation_id = ? AND user_id = ?',
+      ).run(maxId, convId, userId);
+    },
+  };
+}
+
+// ==========================================
+// JSON Fallback Store Implementation
+// ==========================================
+function createJsonStore(jsonPath: string): DatabaseStore {
+  function loadState(): JsonDbState {
+    if (fs.existsSync(jsonPath)) {
+      const raw = fs.readFileSync(jsonPath, 'utf-8');
+      return JSON.parse(raw) as JsonDbState;
+    }
+    return {
+      counters: {
+        userId: 0,
+        orderId: 0,
+        auditLogId: 0,
+        smsLogId: 0,
+        conversationId: 0,
+        messageId: 0,
+        invoiceSeq: 1000,
+      },
+      users: [],
+      workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
+      smsSettings: {
+        isActive: true,
+        provider: 'TEST',
+        apiKey: '',
+        username: '',
+        senderLine: '10004346',
+        patternCode: '',
+      },
+      smsLogs: [],
+      orders: [],
+      orderAuditLogs: [],
+      conversations: [],
+      messages: [],
+    };
+  }
+
+  let state: JsonDbState = loadState();
+
+  function persist(): void {
+    const tmpPath = `${jsonPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, jsonPath);
+  }
+
+  if (!fs.existsSync(jsonPath)) {
+    persist();
+  }
+
+  function mapMessage(m: JsonDbState['messages'][number]): Message {
+    const sender = state.users.find((u) => u.id === m.senderId);
+    let replyToSenderName: string | null = null;
+    let replyToBody: string | null = null;
+    if (m.replyToId) {
+      const parent = state.messages.find((pm) => pm.id === m.replyToId);
+      if (parent) {
+        const parentSender = state.users.find((u) => u.id === parent.senderId);
+        replyToSenderName = parentSender?.fullName ?? 'کاربر';
+        replyToBody = parent.body;
+      }
+    }
+    return {
+      ...m,
+      senderName: sender?.fullName ?? 'کاربر حذف‌شده',
+      senderDepartment: sender?.department ?? '',
+      replyToSenderName,
+      replyToBody,
+    };
+  }
+
+  function mapConversation(c: JsonDbState['conversations'][number], forUserId?: number): Conversation {
+    const members: ConversationMember[] = c.members
+      .map((m) => {
+        const u = state.users.find((user) => user.id === m.userId);
+        if (!u) return null;
+        return {
+          userId: u.id,
+          fullName: u.fullName,
+          username: u.username,
+          department: u.department,
+          isChannelAdmin: m.isChannelAdmin,
+        };
+      })
+      .filter((x): x is ConversationMember => x !== null);
+
+    const convMsgs = state.messages.filter((m) => m.conversationId === c.id);
+    const lastMsg = convMsgs.length > 0 ? mapMessage(convMsgs[convMsgs.length - 1]) : null;
+    let unreadCount = 0;
+    if (forUserId !== undefined) {
+      const lastReadId = c.reads[forUserId] ?? 0;
+      unreadCount = convMsgs.filter((m) => m.id > lastReadId && m.senderId !== forUserId).length;
+    }
+
+    let computedTitle = c.title;
+    if (c.type === 'DM' && forUserId !== undefined) {
+      const other = members.find((m) => m.userId !== forUserId);
+      if (other) computedTitle = other.fullName;
+    }
+
+    return {
+      id: c.id,
+      type: c.type,
+      title: computedTitle,
+      isOfficial: c.isOfficial,
+      createdById: c.createdById,
+      createdAt: c.createdAt,
+      members,
+      lastMessage: lastMsg,
+      unreadCount,
+    };
+  }
+
+  return {
+    engine: 'json',
+    getUserById(id) {
+      const u = state.users.find((x) => x.id === id);
+      return u ? sanitizeUser(u) : null;
+    },
+    getUserAuthByUsername(username) {
+      const target = username.trim().toLowerCase();
+      return state.users.find((x) => x.username.toLowerCase() === target) ?? null;
+    },
+    listUsers() {
+      return state.users.map(sanitizeUser);
+    },
+    listDispatchers() {
+      return this.listUsers().filter((u) => u.isActive && u.permissions.warehouseDispatch);
+    },
+    listUsersByPermission(perm) {
+      return this.listUsers().filter((u) => u.isActive && (u.permissions[perm] || u.role === 'ADMIN'));
+    },
+    createUser(input) {
+      state.counters.userId += 1;
+      const rec: UserRecord = {
+        id: state.counters.userId,
+        fullName: input.fullName,
+        username: input.username.trim(),
+        passwordHash: hashPassword(input.password),
+        mobile: input.mobile.trim(),
+        role: input.role,
+        department: input.department,
+        isActive: input.isActive,
+        permissions: input.permissions,
+        createdAt: nowIso(),
+      };
+      state.users.push(rec);
+      persist();
+      return sanitizeUser(rec);
+    },
+    updateUser(id, input) {
+      const idx = state.users.findIndex((u) => u.id === id);
+      if (idx === -1) return null;
+      const existing = state.users[idx];
+      state.users[idx] = {
+        ...existing,
+        fullName: input.fullName,
+        username: input.username.trim(),
+        passwordHash: input.password && input.password.trim() ? hashPassword(input.password.trim()) : existing.passwordHash,
+        mobile: input.mobile.trim(),
+        role: input.role,
+        department: input.department,
+        isActive: input.isActive,
+        permissions: input.permissions,
+      };
+      persist();
+      return sanitizeUser(state.users[idx]);
+    },
+    deleteUser(id) {
+      const before = state.users.length;
+      state.users = state.users.filter((u) => u.id !== id);
+      if (state.users.length !== before) {
+        persist();
+        return true;
+      }
+      return false;
+    },
+
+    listWorkflowStages() {
+      return [...state.workflowStages].sort((a, b) => a.stepNumber - b.stepNumber);
+    },
+    getWorkflowStage(stepKey) {
+      return state.workflowStages.find((s) => s.stepKey === stepKey) ?? null;
+    },
+    updateWorkflowStage(stepKey, patch) {
+      const stage = state.workflowStages.find((s) => s.stepKey === stepKey);
+      if (!stage) return null;
+      stage.title = patch.title;
+      stage.description = patch.description;
+      stage.smsEnabled = patch.smsEnabled;
+      stage.smsTemplate = patch.smsTemplate;
+      persist();
+      return stage;
+    },
+
+    getSmsSettings() {
+      return { ...state.smsSettings };
+    },
+    updateSmsSettings(settings) {
+      state.smsSettings = { ...settings };
+      persist();
+      return { ...state.smsSettings };
+    },
+    createSmsLog(entry) {
+      state.counters.smsLogId += 1;
+      const log: SmsLog = {
+        id: state.counters.smsLogId,
+        ...entry,
+        createdAt: nowIso(),
+      };
+      state.smsLogs.unshift(log);
+      persist();
+      return log;
+    },
+    listSmsLogs(search) {
+      const q = search?.trim().toLowerCase();
+      const filtered = q
+        ? state.smsLogs.filter(
+            (l) =>
+              l.recipientMobile.toLowerCase().includes(q) ||
+              l.recipientName.toLowerCase().includes(q) ||
+              l.message.toLowerCase().includes(q) ||
+              l.stageKey.toLowerCase().includes(q),
+          )
+        : state.smsLogs;
+      return filtered.slice(0, 200);
+    },
+
+    listOrders() {
+      return [...state.orders]
+        .sort((a, b) => b.id - a.id)
+        .map((o) => ({
+          ...o,
+          auditLogs: state.orderAuditLogs.filter((l) => l.orderId === o.id),
+        }));
+    },
+    getOrderById(id) {
+      const o = state.orders.find((x) => x.id === id);
+      if (!o) return null;
+      return { ...o, auditLogs: state.orderAuditLogs.filter((l) => l.orderId === o.id) };
+    },
+    getOrderByToken(token) {
+      const o = state.orders.find((x) => x.publicToken === token);
+      if (!o) return null;
+      return { ...o, auditLogs: state.orderAuditLogs.filter((l) => l.orderId === o.id) };
+    },
+    createOrder(input) {
+      state.counters.orderId += 1;
+      const id = state.counters.orderId;
+      const orderCode = `ORD-1405-${1000 + id}`;
+      const createdAt = nowIso();
+      const order: Order = {
+        id,
+        orderCode,
+        invoiceNumber: null,
+        customerName: input.customerName,
+        customerMobile: input.customerMobile,
+        description: input.description,
+        totalAmount: input.totalAmount,
+        proformaPdfUrl: input.proformaPdfUrl,
+        finalInvoicePdfUrl: null,
+        status: 'PENDING_SALES_MANAGER_PROFORMA',
+        paymentType: null,
+        paymentNotes: null,
+        salesRepConfirmed: false,
+        publicToken: crypto.randomBytes(18).toString('hex'),
+        customerSignatureUrl: null,
+        customerSignedAt: null,
+        customerSignedIp: null,
+        fulfillmentType: null,
+        fulfillmentNotes: null,
+        createdById: input.createdById,
+        createdByName: input.createdByName,
+        createdAt,
+        updatedAt: createdAt,
+      };
+      state.orders.push(order);
+      state.counters.auditLogId += 1;
+      state.orderAuditLogs.push({
+        id: state.counters.auditLogId,
+        orderId: id,
+        userId: input.createdById,
+        actorName: input.createdByName,
+        actorRole: input.actorRole,
+        action: 'ثبت پیش‌فاکتور جدید',
+        fromStatus: null,
+        toStatus: 'PENDING_SALES_MANAGER_PROFORMA',
+        notes: 'پیش‌فاکتور ثبت و جهت بررسی به مدیر فروش ارسال شد.',
+        createdAt,
+      });
+      persist();
+      return this.getOrderById(id)!;
+    },
+    updateOrder(id, patch, auditEntry) {
+      const idx = state.orders.findIndex((o) => o.id === id);
+      if (idx === -1) return null;
+      const updatedAt = nowIso();
+      state.orders[idx] = {
+        ...state.orders[idx],
+        ...patch,
+        updatedAt,
+      };
+      if (auditEntry) {
+        state.counters.auditLogId += 1;
+        state.orderAuditLogs.push({
+          id: state.counters.auditLogId,
+          orderId: id,
+          ...auditEntry,
+          createdAt: updatedAt,
+        });
+      }
+      persist();
+      return this.getOrderById(id);
+    },
+    nextInvoiceNumber() {
+      state.counters.invoiceSeq += 1;
+      persist();
+      return `INV-1405-${state.counters.invoiceSeq}`;
+    },
+
+    listConversationsForUser(userId) {
+      return state.conversations
+        .filter((c) => c.members.some((m) => m.userId === userId))
+        .sort((a, b) => Number(b.isOfficial) - Number(a.isOfficial) || a.id - b.id)
+        .map((c) => mapConversation(c, userId));
+    },
+    listAllConversationsAdmin() {
+      return [...state.conversations]
+        .sort((a, b) => Number(b.isOfficial) - Number(a.isOfficial) || a.id - b.id)
+        .map((c) => mapConversation(c));
+    },
+    getConversationById(convId, forUserId) {
+      const c = state.conversations.find((x) => x.id === convId);
+      return c ? mapConversation(c, forUserId) : null;
+    },
+    findOrCreateDm(userIdA, userIdB) {
+      const existing = state.conversations.find(
+        (c) =>
+          c.type === 'DM' &&
+          c.members.length === 2 &&
+          c.members.some((m) => m.userId === userIdA) &&
+          c.members.some((m) => m.userId === userIdB),
+      );
+      if (existing) return mapConversation(existing, userIdA);
+      state.counters.conversationId += 1;
+      const conv = {
+        id: state.counters.conversationId,
+        type: 'DM' as const,
+        title: 'گفتگوی خصوصی',
+        isOfficial: false,
+        createdById: userIdA,
+        createdAt: nowIso(),
+        members: [
+          { userId: userIdA, isChannelAdmin: false },
+          { userId: userIdB, isChannelAdmin: false },
+        ],
+        reads: {},
+      };
+      state.conversations.push(conv);
+      persist();
+      return mapConversation(conv, userIdA);
+    },
+    createGroupOrChannel(input) {
+      state.counters.conversationId += 1;
+      const uniqueMembers = Array.from(new Set([input.createdById, ...input.memberIds]));
+      const adminSet = new Set([input.createdById, ...(input.adminIds ?? [])]);
+      const conv = {
+        id: state.counters.conversationId,
+        type: input.type,
+        title: input.title,
+        isOfficial: input.isOfficial,
+        createdById: input.createdById,
+        createdAt: nowIso(),
+        members: uniqueMembers.map((uid) => ({ userId: uid, isChannelAdmin: adminSet.has(uid) })),
+        reads: {},
+      };
+      state.conversations.push(conv);
+      persist();
+      return mapConversation(conv, input.createdById);
+    },
+    updateConversationMembers(convId, memberIds, adminIds) {
+      const conv = state.conversations.find((c) => c.id === convId);
+      if (!conv) return null;
+      const oldAdminSet = new Set(conv.members.filter((m) => m.isChannelAdmin).map((m) => m.userId));
+      const nextAdminSet = adminIds ? new Set(adminIds) : oldAdminSet;
+      conv.members = Array.from(new Set(memberIds)).map((uid) => ({
+        userId: uid,
+        isChannelAdmin: nextAdminSet.has(uid),
+      }));
+      persist();
+      return mapConversation(conv);
+    },
+    deleteConversation(convId) {
+      const before = state.conversations.length;
+      state.conversations = state.conversations.filter((c) => c.id !== convId);
+      state.messages = state.messages.filter((m) => m.conversationId !== convId);
+      if (state.conversations.length !== before) {
+        persist();
+        return true;
+      }
+      return false;
+    },
+    listMessages(convId) {
+      return state.messages.filter((m) => m.conversationId === convId).map(mapMessage);
+    },
+    getMessageById(msgId) {
+      const m = state.messages.find((x) => x.id === msgId);
+      return m ? mapMessage(m) : null;
+    },
+    createMessage(input) {
+      state.counters.messageId += 1;
+      const msg = {
+        id: state.counters.messageId,
+        conversationId: input.conversationId,
+        senderId: input.senderId,
+        body: input.body,
+        attachmentUrl: input.attachmentUrl ?? null,
+        attachmentName: input.attachmentName ?? null,
+        attachmentType: input.attachmentType ?? null,
+        replyToId: input.replyToId ?? null,
+        createdAt: nowIso(),
+      };
+      state.messages.push(msg);
+      const conv = state.conversations.find((c) => c.id === input.conversationId);
+      if (conv) {
+        conv.reads[input.senderId] = Math.max(conv.reads[input.senderId] ?? 0, msg.id);
+      }
+      persist();
+      return mapMessage(msg);
+    },
+    deleteMessage(msgId) {
+      const msg = state.messages.find((m) => m.id === msgId);
+      if (!msg) return { deleted: false, conversationId: null };
+      state.messages = state.messages.filter((m) => m.id !== msgId);
+      persist();
+      return { deleted: true, conversationId: msg.conversationId };
+    },
+    markConversationRead(convId, userId) {
+      const conv = state.conversations.find((c) => c.id === convId);
+      if (!conv) return;
+      const maxId = state.messages
+        .filter((m) => m.conversationId === convId)
+        .reduce((max, m) => Math.max(max, m.id), 0);
+      conv.reads[userId] = Math.max(conv.reads[userId] ?? 0, maxId);
+      persist();
+    },
+  };
+}

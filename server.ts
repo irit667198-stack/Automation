@@ -1,0 +1,1285 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import { Server as SocketIOServer } from 'socket.io';
+import {
+  canPerformStep,
+  formatToman,
+  getDefaultPermissionsForRole,
+  getNextStatus,
+  ROLE_LABELS_FA,
+  type FulfillmentType,
+  type PaymentType,
+  type SmsProvider,
+  type UserPermissions,
+  type UserRole,
+} from './src/shared/workflow.ts';
+import {
+  createAuthMiddleware,
+  requireAdmin,
+  signToken,
+  verifyPassword,
+  verifyToken,
+  type AuthenticatedRequest,
+} from './src/server/auth.ts';
+import { initializeDatabase } from './src/server/db.ts';
+import { stampFinalInvoicePdf } from './src/server/pdf.ts';
+import { triggerWorkflowSmsAsync } from './src/server/sms.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+const DIST_DIR = path.resolve(process.cwd(), 'dist');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function resolveBaseUrl(req: express.Request): string {
+  const configured = process.env.APP_BASE_URL?.trim();
+  if (configured && !configured.includes('localhost')) {
+    return configured.replace(/\/+$/, '');
+  }
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader || req.protocol || 'http';
+  const hostHeader = req.headers['x-forwarded-host'];
+  const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || req.get('host');
+  if (host) {
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+  return (configured || `http://localhost:${PORT}`).replace(/\/+$/, '');
+}
+
+function safeUploadPathFromUrl(urlPath: string): string | null {
+  if (!urlPath.startsWith('/uploads/')) return null;
+  const rel = urlPath.slice('/uploads/'.length);
+  const resolved = path.resolve(UPLOADS_DIR, rel);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, UPLOADS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
+    const safeExt = ext && ext.length <= 10 ? ext : '.bin';
+    cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${safeExt}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 20 * 1024 * 1024 },
+});
+
+async function startServer(): Promise<void> {
+  const store = await initializeDatabase(DATA_DIR, UPLOADS_DIR);
+  const app = express();
+  const httpServer = http.createServer(app);
+  const io = new SocketIOServer(httpServer, {
+    cors: {
+      origin: false,
+    },
+  });
+
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '6mb' }));
+  app.use(express.urlencoded({ extended: true }));
+
+  // Serve /uploads safely with path confinement
+  app.get('/uploads/:filename', (req, res) => {
+    const rawName = path.basename(req.params.filename || '');
+    const resolved = path.resolve(UPLOADS_DIR, rawName);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'فایل مورد نظر یافت نشد.' });
+      return;
+    }
+    res.sendFile(resolved);
+  });
+
+  const requireAuth = createAuthMiddleware((id) => store.getUserById(id));
+
+  // Online presence tracking via Socket.io
+  const userSocketCount = new Map<number, number>();
+  function getOnlineUserIds(): number[] {
+    return Array.from(userSocketCount.entries())
+      .filter(([, count]) => count > 0)
+      .map(([uid]) => uid);
+  }
+
+  io.use((socket, next) => {
+    const token =
+      typeof socket.handshake.auth?.token === 'string'
+        ? socket.handshake.auth.token
+        : typeof socket.handshake.headers.authorization === 'string' &&
+            socket.handshake.headers.authorization.startsWith('Bearer ')
+          ? socket.handshake.headers.authorization.slice(7)
+          : '';
+    if (!token) {
+      next(new Error('UNAUTHORIZED'));
+      return;
+    }
+    const payload = verifyToken(token);
+    if (!payload) {
+      next(new Error('UNAUTHORIZED'));
+      return;
+    }
+    const user = store.getUserById(payload.userId);
+    if (!user || !user.isActive) {
+      next(new Error('UNAUTHORIZED'));
+      return;
+    }
+    socket.data.user = user;
+    next();
+  });
+
+  io.on('connection', (socket) => {
+    const user = socket.data.user;
+    if (!user) return;
+    socket.join(`user:${user.id}`);
+
+    const convs = store.listConversationsForUser(user.id);
+    for (const c of convs) {
+      socket.join(`conv:${c.id}`);
+    }
+
+    userSocketCount.set(user.id, (userSocketCount.get(user.id) ?? 0) + 1);
+    io.emit('presence:update', { onlineUserIds: getOnlineUserIds() });
+
+    socket.on('conversation:join', (convId: number) => {
+      const conv = store.getConversationById(Number(convId), user.id);
+      if (conv && conv.members.some((m) => m.userId === user.id)) {
+        socket.join(`conv:${conv.id}`);
+      }
+    });
+
+    socket.on('disconnect', () => {
+      const nextCount = Math.max(0, (userSocketCount.get(user.id) ?? 1) - 1);
+      if (nextCount === 0) {
+        userSocketCount.delete(user.id);
+      } else {
+        userSocketCount.set(user.id, nextCount);
+      }
+      io.emit('presence:update', { onlineUserIds: getOnlineUserIds() });
+    });
+  });
+
+  function emitOrderUpdated(orderId: number): void {
+    const order = store.getOrderById(orderId);
+    if (order) {
+      io.emit('order:updated', { order });
+    }
+  }
+
+  function joinUsersToConversationRoom(convId: number, userIds: number[]): void {
+    for (const uid of userIds) {
+      io.in(`user:${uid}`).socketsJoin(`conv:${convId}`);
+    }
+  }
+
+  // ==========================================
+  // Auth Routes
+  // ==========================================
+  app.post('/api/auth/login', (req, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!username || !password) {
+      res.status(400).json({ error: 'نام کاربری و رمز عبور الزامی است.' });
+      return;
+    }
+    const userRec = store.getUserAuthByUsername(username);
+    if (!userRec || !verifyPassword(password, userRec.passwordHash)) {
+      res.status(401).json({ error: 'نام کاربری یا رمز عبور اشتباه است.' });
+      return;
+    }
+    if (!userRec.isActive) {
+      res.status(403).json({ error: 'حساب کاربری شما غیرفعال شده است. با مدیر سیستم تماس بگیرید.' });
+      return;
+    }
+    const publicUser = store.getUserById(userRec.id)!;
+    const token = signToken(publicUser);
+    res.json({ token, user: publicUser });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  // ==========================================
+  // Public Customer Verification Routes (No Login)
+  // ==========================================
+  app.get('/api/public/invoice/:token', (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const order = store.getOrderByToken(token);
+    if (!order) {
+      res.status(404).json({ error: 'فاکتور مورد نظر یافت نشد یا لینک نامعتبر است.' });
+      return;
+    }
+    res.json({
+      invoice: {
+        orderCode: order.orderCode,
+        invoiceNumber: order.invoiceNumber,
+        customerName: order.customerName,
+        customerMobile: order.customerMobile,
+        description: order.description,
+        totalAmount: order.totalAmount,
+        paymentType: order.paymentType,
+        paymentNotes: order.paymentNotes,
+        pdfUrl: order.finalInvoicePdfUrl || order.proformaPdfUrl,
+        status: order.status,
+        customerSignatureUrl: order.customerSignatureUrl,
+        customerSignedAt: order.customerSignedAt,
+        createdByName: order.createdByName,
+      },
+    });
+  });
+
+  app.post('/api/public/invoice/:token/sign', (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const order = store.getOrderByToken(token);
+    if (!order) {
+      res.status(404).json({ error: 'فاکتور مورد نظر یافت نشد.' });
+      return;
+    }
+    if (order.status !== 'READY_FOR_CUSTOMER') {
+      res.status(400).json({ error: 'این فاکتور قبلاً تایید شده یا در وضعیت امضا قرار ندارد.' });
+      return;
+    }
+    const confirmed = Boolean(req.body?.confirmed);
+    const signatureDataUrl = typeof req.body?.signatureDataUrl === 'string' ? req.body.signatureDataUrl : '';
+    if (!confirmed) {
+      res.status(400).json({ error: 'لطفاً تیک «تایید نهایی فاکتور» را فعال نمایید.' });
+      return;
+    }
+    const pngPrefix = 'data:image/png;base64,';
+    if (!signatureDataUrl.startsWith(pngPrefix)) {
+      res.status(400).json({ error: 'فرمت امضای دیجیتال نامعتبر است.' });
+      return;
+    }
+    const base64Body = signatureDataUrl.slice(pngPrefix.length);
+    const pngBuffer = Buffer.from(base64Body, 'base64');
+    if (pngBuffer.length < 150 || pngBuffer.length > 2 * 1024 * 1024) {
+      res.status(400).json({ error: 'لطفاً امضای خود را داخل کادر رسم نمایید.' });
+      return;
+    }
+    // Verify PNG magic signature bytes
+    const isPngMagic =
+      pngBuffer[0] === 0x89 && pngBuffer[1] === 0x50 && pngBuffer[2] === 0x4e && pngBuffer[3] === 0x47;
+    if (!isPngMagic) {
+      res.status(400).json({ error: 'تصویر امضا معتبر نیست.' });
+      return;
+    }
+
+    const sigFilename = `signature-${order.id}-${Date.now()}.png`;
+    fs.writeFileSync(path.join(UPLOADS_DIR, sigFilename), pngBuffer);
+    const signedAt = new Date().toISOString();
+    const forwardedIp = req.headers['x-forwarded-for'];
+    const clientIp =
+      (Array.isArray(forwardedIp) ? forwardedIp[0] : forwardedIp?.split(',')[0]?.trim()) ||
+      req.ip ||
+      'unknown';
+
+    const nextStatus = getNextStatus(order.status, 'CUSTOMER_SIGN')!;
+    const updated = store.updateOrder(
+      order.id,
+      {
+        status: nextStatus,
+        customerSignatureUrl: `/uploads/${sigFilename}`,
+        customerSignedAt: signedAt,
+        customerSignedIp: clientIp,
+      },
+      {
+        userId: null,
+        actorName: order.customerName,
+        actorRole: 'مشتری',
+        action: 'تایید و امضای دیجیتال مشتری',
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes: `امضای دیجیتال مشتری با IP ${clientIp} ثبت شد.`,
+      },
+    );
+
+    // Notify Admin-designated Warehouse Dispatcher(s) AND Sales Rep
+    const dispatchers = store.listDispatchers();
+    const salesRep = store.getUserById(order.createdById);
+    const recipients = [
+      ...dispatchers.map((d) => ({ mobile: d.mobile, name: d.fullName })),
+      ...(salesRep ? [{ mobile: salesRep.mobile, name: salesRep.fullName }] : []),
+    ];
+
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'READY_FOR_CUSTOMER',
+      recipients,
+      variables: {
+        order_id: order.orderCode,
+        invoice_no: order.invoiceNumber || order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+        link: `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`,
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // ==========================================
+  // Workflow Orders Routes (8-Step State Machine)
+  // ==========================================
+  app.get('/api/orders', requireAuth, (_req, res) => {
+    res.json({
+      orders: store.listOrders(),
+      stages: store.listWorkflowStages(),
+    });
+  });
+
+  app.get('/api/orders/:id', requireAuth, (req, res) => {
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    res.json({ order, stages: store.listWorkflowStages() });
+  });
+
+  // Step 1: Proforma Creation (Sales Rep)
+  app.post('/api/orders', requireAuth, upload.single('proformaPdf'), (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    if (user.role !== 'ADMIN' && !user.permissions.createProforma) {
+      res.status(403).json({ error: 'شما مجوز ثبت پیش‌فاکتور ندارید.' });
+      return;
+    }
+    const customerName = typeof req.body?.customerName === 'string' ? req.body.customerName.trim() : '';
+    const customerMobile = typeof req.body?.customerMobile === 'string' ? req.body.customerMobile.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const totalAmount = Number(req.body?.totalAmount);
+
+    if (!customerName || !customerMobile || !description || !Number.isFinite(totalAmount) || totalAmount <= 0) {
+      res.status(400).json({ error: 'لطفاً نام مشتری، شماره موبایل، شرح سفارش و مبلغ معتبر را وارد نمایید.' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: 'آپلود فایل PDF پیش‌فاکتور الزامی است.' });
+      return;
+    }
+
+    const order = store.createOrder({
+      customerName,
+      customerMobile,
+      description,
+      totalAmount,
+      proformaPdfUrl: `/uploads/${req.file.filename}`,
+      createdById: user.id,
+      createdByName: user.fullName,
+      actorRole: ROLE_LABELS_FA[user.role],
+    });
+
+    const salesManagers = store.listUsersByPermission('approveProforma');
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'PROFORMA_CREATED',
+      recipients: salesManagers.map((m) => ({ mobile: m.mobile, name: m.fullName })),
+      variables: {
+        order_id: order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.status(201).json({ order });
+  });
+
+  // Resubmit after Sales Manager rejection
+  app.post('/api/orders/:id/resubmit', requireAuth, upload.single('proformaPdf'), (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'RESUBMIT_PROFORMA')) {
+      res.status(403).json({ error: 'امکان ارسال مجدد در این مرحله برای شما وجود ندارد.' });
+      return;
+    }
+    const nextStatus = getNextStatus(order.status, 'RESUBMIT_PROFORMA')!;
+    const description =
+      typeof req.body?.description === 'string' && req.body.description.trim()
+        ? req.body.description.trim()
+        : order.description;
+    const totalAmount =
+      req.body?.totalAmount && Number.isFinite(Number(req.body.totalAmount)) && Number(req.body.totalAmount) > 0
+        ? Number(req.body.totalAmount)
+        : order.totalAmount;
+    const proformaPdfUrl = req.file ? `/uploads/${req.file.filename}` : order.proformaPdfUrl;
+    const notes = typeof req.body?.notes === 'string' && req.body.notes.trim() ? req.body.notes.trim() : 'پیش‌فاکتور اصلاح و مجدداً ارسال شد.';
+
+    const updated = store.updateOrder(
+      order.id,
+      { status: nextStatus, description, totalAmount, proformaPdfUrl },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: 'اصلاح و ارسال مجدد پیش‌فاکتور',
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes,
+      },
+    );
+
+    const salesManagers = store.listUsersByPermission('approveProforma');
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'PROFORMA_CREATED',
+      recipients: salesManagers.map((m) => ({ mobile: m.mobile, name: m.fullName })),
+      variables: {
+        order_id: order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(totalAmount),
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // Step 2: Sales Manager Proforma Review
+  app.post('/api/orders/:id/manager-proforma', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    const decision = req.body?.decision === 'REJECT' ? 'REJECT' : 'APPROVE';
+    const action = decision === 'APPROVE' ? 'MANAGER_APPROVE_PROFORMA' : 'MANAGER_REJECT_PROFORMA';
+    if (!canPerformStep(user, order, action)) {
+      res.status(403).json({ error: 'شما مجوز بررسی پیش‌فاکتور در این مرحله را ندارید.' });
+      return;
+    }
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+    if (decision === 'REJECT' && !notes) {
+      res.status(400).json({ error: 'هنگام رد پیش‌فاکتور، درج علت رد الزامی است.' });
+      return;
+    }
+
+    const nextStatus = getNextStatus(order.status, action)!;
+    const updated = store.updateOrder(
+      order.id,
+      { status: nextStatus },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: decision === 'APPROVE' ? 'تایید پیش‌فاکتور توسط مدیر فروش' : 'رد پیش‌فاکتور توسط مدیر فروش',
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes: notes || (decision === 'APPROVE' ? 'پیش‌فاکتور تایید و به واحد مالی ارسال شد.' : ''),
+      },
+    );
+
+    if (decision === 'APPROVE') {
+      const financeUsers = store.listUsersByPermission('approveFinance');
+      triggerWorkflowSmsAsync({
+        store,
+        orderId: order.id,
+        stageKey: 'PENDING_SALES_MANAGER_PROFORMA',
+        recipients: financeUsers.map((u) => ({ mobile: u.mobile, name: u.fullName })),
+        variables: {
+          order_id: order.orderCode,
+          customer: order.customerName,
+          amount: formatToman(order.totalAmount),
+        },
+      });
+    } else {
+      const salesRep = store.getUserById(order.createdById);
+      if (salesRep) {
+        triggerWorkflowSmsAsync({
+          store,
+          orderId: order.id,
+          stageKey: 'PROFORMA_CREATED',
+          recipients: [{ mobile: salesRep.mobile, name: salesRep.fullName }],
+          variables: {
+            order_id: order.orderCode,
+            customer: order.customerName,
+            amount: formatToman(order.totalAmount),
+          },
+          fallbackMessage: `پیش‌فاکتور سفارش ${order.orderCode} (${order.customerName}) توسط مدیر فروش رد شد. علت: ${notes}`,
+        });
+      }
+    }
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // Step 3: Finance Review & Payment Type
+  app.post('/api/orders/:id/finance', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'FINANCE_APPROVE')) {
+      res.status(403).json({ error: 'شما مجوز تایید واحد مالی را ندارید.' });
+      return;
+    }
+    const paymentType: PaymentType | null =
+      req.body?.paymentType === 'CASH' || req.body?.paymentType === 'CHECK' ? req.body.paymentType : null;
+    if (!paymentType) {
+      res.status(400).json({ error: 'لطفاً نحوه پرداخت (نقدی یا چک) را مشخص کنید.' });
+      return;
+    }
+    const paymentNotes = typeof req.body?.paymentNotes === 'string' ? req.body.paymentNotes.trim() : '';
+    if (paymentType === 'CHECK' && !paymentNotes) {
+      res.status(400).json({ error: 'برای پرداخت چکی، ثبت شماره چک و تاریخ سررسید الزامی است.' });
+      return;
+    }
+
+    const nextStatus = getNextStatus(order.status, 'FINANCE_APPROVE')!;
+    const paymentLabel = paymentType === 'CASH' ? 'نقدی' : 'چک';
+    const updated = store.updateOrder(
+      order.id,
+      {
+        status: nextStatus,
+        paymentType,
+        paymentNotes: paymentNotes || `پرداخت ${paymentLabel}`,
+      },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: `تایید مالی (${paymentLabel})`,
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes: paymentNotes ? `نحوه تسویه: ${paymentLabel} — ${paymentNotes}` : `نحوه تسویه: ${paymentLabel}`,
+      },
+    );
+
+    const salesRep = store.getUserById(order.createdById);
+    if (salesRep) {
+      triggerWorkflowSmsAsync({
+        store,
+        orderId: order.id,
+        stageKey: 'PENDING_FINANCE',
+        recipients: [{ mobile: salesRep.mobile, name: salesRep.fullName }],
+        variables: {
+          order_id: order.orderCode,
+          customer: order.customerName,
+          amount: formatToman(order.totalAmount),
+        },
+      });
+    }
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // Step 4: Final Confirmation by Sales Rep & Accounting
+  app.post('/api/orders/:id/sales-confirm', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'SALES_CONFIRM_ACCOUNTING')) {
+      res.status(403).json({ error: 'فقط کارشناس فروش ثبت‌کننده سفارش (یا مدیر سیستم) مجاز به تایید این مرحله است.' });
+      return;
+    }
+    if (!req.body?.confirmed) {
+      res.status(400).json({ error: 'تایید هماهنگی نهایی با حسابداری الزامی است.' });
+      return;
+    }
+    const notes = typeof req.body?.notes === 'string' && req.body.notes.trim()
+      ? req.body.notes.trim()
+      : 'هماهنگی نهایی با حسابداری انجام و تایید شد.';
+
+    const nextStatus = getNextStatus(order.status, 'SALES_CONFIRM_ACCOUNTING')!;
+    const updated = store.updateOrder(
+      order.id,
+      {
+        status: nextStatus,
+        salesRepConfirmed: true,
+      },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: 'تایید نهایی کارشناس فروش و حسابداری',
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes,
+      },
+    );
+
+    const managers = store.listUsersByPermission('finalSalesApproval');
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'RETURNED_TO_SALES_REP',
+      recipients: managers.map((m) => ({ mobile: m.mobile, name: m.fullName })),
+      variables: {
+        order_id: order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // Step 5: Final Sales Manager Approval & Invoice Conversion
+  app.post(
+    '/api/orders/:id/final-approve',
+    requireAuth,
+    upload.single('finalInvoicePdf'),
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      const order = store.getOrderById(Number(req.params.id));
+      if (!order) {
+        res.status(404).json({ error: 'سفارش یافت نشد.' });
+        return;
+      }
+      if (!canPerformStep(user, order, 'MANAGER_FINAL_APPROVE')) {
+        res.status(403).json({ error: 'شما مجوز تایید نهایی و صدور فاکتور فروش را ندارید.' });
+        return;
+      }
+
+      const invoiceNumber = order.invoiceNumber || store.nextInvoiceNumber();
+      let finalInvoicePdfUrl = order.proformaPdfUrl;
+
+      if (req.file) {
+        finalInvoicePdfUrl = `/uploads/${req.file.filename}`;
+      } else {
+        const sourcePath = safeUploadPathFromUrl(order.proformaPdfUrl);
+        const stampedName = `invoice-${invoiceNumber}-${Date.now()}.pdf`;
+        const destPath = path.join(UPLOADS_DIR, stampedName);
+        if (sourcePath && fs.existsSync(sourcePath)) {
+          await stampFinalInvoicePdf(sourcePath, destPath, invoiceNumber, order.orderCode, order.totalAmount);
+          finalInvoicePdfUrl = `/uploads/${stampedName}`;
+        }
+      }
+
+      const nextStatus = getNextStatus(order.status, 'MANAGER_FINAL_APPROVE')!;
+      const notes =
+        typeof req.body?.notes === 'string' && req.body.notes.trim()
+          ? req.body.notes.trim()
+          : `فاکتور رسمی با شماره ${invoiceNumber} صادر و لینک مشتری فعال شد.`;
+
+      const updated = store.updateOrder(
+        order.id,
+        {
+          status: nextStatus,
+          invoiceNumber,
+          finalInvoicePdfUrl,
+        },
+        {
+          userId: user.id,
+          actorName: user.fullName,
+          actorRole: ROLE_LABELS_FA[user.role],
+          action: 'تایید نهایی و تبدیل به فاکتور فروش',
+          fromStatus: order.status,
+          toStatus: nextStatus,
+          notes,
+        },
+      );
+
+      const publicLink = `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
+      triggerWorkflowSmsAsync({
+        store,
+        orderId: order.id,
+        stageKey: 'PENDING_FINAL_SALES_MANAGER',
+        recipients: [{ mobile: order.customerMobile, name: order.customerName }],
+        variables: {
+          order_id: order.orderCode,
+          invoice_no: invoiceNumber,
+          customer: order.customerName,
+          amount: formatToman(order.totalAmount),
+          link: publicLink,
+        },
+      });
+
+      emitOrderUpdated(order.id);
+      res.json({ order: updated, publicLink });
+    },
+  );
+
+  // Step 6 Helper: Resend Customer SMS
+  app.post('/api/orders/:id/resend-sms', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'RESEND_CUSTOMER_SMS')) {
+      res.status(403).json({ error: 'شما مجوز ارسال مجدد پیامک مشتری را ندارید.' });
+      return;
+    }
+
+    const publicLink = `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'PENDING_FINAL_SALES_MANAGER',
+      recipients: [{ mobile: order.customerMobile, name: order.customerName }],
+      variables: {
+        order_id: order.orderCode,
+        invoice_no: order.invoiceNumber || order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+        link: publicLink,
+      },
+    });
+
+    res.json({ ok: true, publicLink, message: 'پیامک لینک تایید فاکتور در صف ارسال قرار گرفت.' });
+  });
+
+  // Step 7: Dispatch to Warehouse (only Admin-designated Dispatcher)
+  app.post('/api/orders/:id/dispatch-warehouse', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'DISPATCH_TO_WAREHOUSE')) {
+      res.status(403).json({ error: 'فقط کاربر مجاز ارسال به انبار امکان اجرای این مرحله را دارد.' });
+      return;
+    }
+
+    const nextStatus = getNextStatus(order.status, 'DISPATCH_TO_WAREHOUSE')!;
+    const notes =
+      typeof req.body?.notes === 'string' && req.body.notes.trim()
+        ? req.body.notes.trim()
+        : 'پرونده پس از بررسی امضای مشتری به واحد انبار ارسال شد.';
+
+    const updated = store.updateOrder(
+      order.id,
+      { status: nextStatus },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: 'ارسال به انبار توسط کاربر مجاز',
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes,
+      },
+    );
+
+    const warehouseUsers = store.listUsersByPermission('warehouseFulfillment');
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'CUSTOMER_APPROVED',
+      recipients: warehouseUsers.map((w) => ({ mobile: w.mobile, name: w.fullName })),
+      variables: {
+        order_id: order.orderCode,
+        invoice_no: order.invoiceNumber || order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // Step 8: Warehouse Fulfillment
+  app.post('/api/orders/:id/warehouse-fulfill', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const order = store.getOrderById(Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: 'سفارش یافت نشد.' });
+      return;
+    }
+    if (!canPerformStep(user, order, 'WAREHOUSE_FULFILL')) {
+      res.status(403).json({ error: 'شما مجوز ثبت اقدام انبار را ندارید.' });
+      return;
+    }
+
+    const fulfillmentType: FulfillmentType | null =
+      req.body?.fulfillmentType === 'SHIPPING' || req.body?.fulfillmentType === 'IN_PERSON'
+        ? req.body.fulfillmentType
+        : null;
+    if (!fulfillmentType) {
+      res.status(400).json({ error: 'لطفاً نوع تحویل (ارسال بار یا تحویل حضوری) را انتخاب کنید.' });
+      return;
+    }
+    const fulfillmentNotes = typeof req.body?.fulfillmentNotes === 'string' ? req.body.fulfillmentNotes.trim() : '';
+    if (fulfillmentType === 'SHIPPING' && !fulfillmentNotes) {
+      res.status(400).json({ error: 'برای ارسال بار، ثبت مشخصات راننده، بارنامه یا کد رهگیری الزامی است.' });
+      return;
+    }
+
+    const nextStatus = getNextStatus(order.status, 'WAREHOUSE_FULFILL')!;
+    const typeLabel = fulfillmentType === 'SHIPPING' ? 'ارسال بار' : 'تحویل حضوری';
+    const updated = store.updateOrder(
+      order.id,
+      {
+        status: nextStatus,
+        fulfillmentType,
+        fulfillmentNotes: fulfillmentNotes || typeLabel,
+      },
+      {
+        userId: user.id,
+        actorName: user.fullName,
+        actorRole: ROLE_LABELS_FA[user.role],
+        action: `تکمیل انبار (${typeLabel})`,
+        fromStatus: order.status,
+        toStatus: nextStatus,
+        notes: fulfillmentNotes ? `${typeLabel} — ${fulfillmentNotes}` : typeLabel,
+      },
+    );
+
+    const salesRep = store.getUserById(order.createdById);
+    const recipients = [
+      { mobile: order.customerMobile, name: order.customerName },
+      ...(salesRep ? [{ mobile: salesRep.mobile, name: salesRep.fullName }] : []),
+    ];
+    triggerWorkflowSmsAsync({
+      store,
+      orderId: order.id,
+      stageKey: 'PENDING_WAREHOUSE',
+      recipients,
+      variables: {
+        order_id: order.orderCode,
+        invoice_no: order.invoiceNumber || order.orderCode,
+        customer: order.customerName,
+        amount: formatToman(order.totalAmount),
+      },
+    });
+
+    emitOrderUpdated(order.id);
+    res.json({ order: updated });
+  });
+
+  // ==========================================
+  // Admin CMS Panel Routes
+  // ==========================================
+  app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ users: store.listUsers() });
+  });
+
+  app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+    const role = (req.body?.role as UserRole) || 'SALES_REP';
+    const department = typeof req.body?.department === 'string' ? req.body.department.trim() : ROLE_LABELS_FA[role];
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true;
+    const permissions: UserPermissions = {
+      ...getDefaultPermissionsForRole(role),
+      ...(req.body?.permissions || {}),
+    };
+
+    if (!fullName || !username || !password || !mobile) {
+      res.status(400).json({ error: 'نام کامل، نام کاربری، رمز عبور و شماره موبایل الزامی هستند.' });
+      return;
+    }
+    if (store.getUserAuthByUsername(username)) {
+      res.status(409).json({ error: 'این نام کاربری قبلاً ثبت شده است.' });
+      return;
+    }
+
+    const user = store.createUser({
+      fullName,
+      username,
+      password,
+      mobile,
+      role,
+      department,
+      isActive,
+      permissions,
+    });
+    res.status(201).json({ user });
+  });
+
+  app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = store.getUserById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'کاربر یافت نشد.' });
+      return;
+    }
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : existing.fullName;
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : existing.username;
+    const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
+    const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : existing.mobile;
+    const role = (req.body?.role as UserRole) || existing.role;
+    const department =
+      typeof req.body?.department === 'string' ? req.body.department.trim() : existing.department;
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : existing.isActive;
+    const permissions: UserPermissions = {
+      ...existing.permissions,
+      ...(req.body?.permissions || {}),
+    };
+
+    if (id === req.authUser!.id && (!isActive || role !== 'ADMIN')) {
+      res.status(400).json({ error: 'نمی‌توانید حساب مدیر فعلی خود را غیرفعال یا نقش آن را تغییر دهید.' });
+      return;
+    }
+
+    const other = store.getUserAuthByUsername(username);
+    if (other && other.id !== id) {
+      res.status(409).json({ error: 'این نام کاربری متعلق به کاربر دیگری است.' });
+      return;
+    }
+
+    const updated = store.updateUser(id, {
+      fullName,
+      username,
+      password,
+      mobile,
+      role,
+      department,
+      isActive,
+      permissions,
+    });
+    res.json({ user: updated });
+  });
+
+  app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (id === req.authUser!.id) {
+      res.status(400).json({ error: 'حذف حساب کاربری که با آن وارد شده‌اید مجاز نیست.' });
+      return;
+    }
+    const ok = store.deleteUser(id);
+    if (!ok) {
+      res.status(404).json({ error: 'کاربر یافت نشد.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Tab 2: Workflow Stages CMS
+  app.get('/api/admin/workflow-stages', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ stages: store.listWorkflowStages() });
+  });
+
+  app.put('/api/admin/workflow-stages/:stepKey', requireAuth, requireAdmin, (req, res) => {
+    const stepKey = String(req.params.stepKey || '');
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const smsEnabled = Boolean(req.body?.smsEnabled);
+    const smsTemplate = typeof req.body?.smsTemplate === 'string' ? req.body.smsTemplate : '';
+    if (!title) {
+      res.status(400).json({ error: 'عنوان فارسی مرحله نمی‌تواند خالی باشد.' });
+      return;
+    }
+    const updated = store.updateWorkflowStage(stepKey, {
+      title,
+      description,
+      smsEnabled,
+      smsTemplate,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'مرحله مورد نظر یافت نشد.' });
+      return;
+    }
+    res.json({ stage: updated });
+  });
+
+  // Tab 3: SMS Gateway & Logs
+  app.get('/api/admin/sms-settings', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ settings: store.getSmsSettings() });
+  });
+
+  app.put('/api/admin/sms-settings', requireAuth, requireAdmin, (req, res) => {
+    const provider: SmsProvider =
+      req.body?.provider === 'KAVENEGAR' || req.body?.provider === 'MELIPAYAMAK' ? req.body.provider : 'TEST';
+    const settings = store.updateSmsSettings({
+      isActive: Boolean(req.body?.isActive),
+      provider,
+      apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '',
+      username: typeof req.body?.username === 'string' ? req.body.username.trim() : '',
+      senderLine: typeof req.body?.senderLine === 'string' ? req.body.senderLine.trim() : '',
+      patternCode: typeof req.body?.patternCode === 'string' ? req.body.patternCode.trim() : '',
+    });
+    res.json({ settings });
+  });
+
+  app.get('/api/admin/sms-logs', requireAuth, requireAdmin, (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    res.json({ logs: store.listSmsLogs(q) });
+  });
+
+  // Tab 4: Messenger Moderation (Admin)
+  app.get('/api/admin/messenger/conversations', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ conversations: store.listAllConversationsAdmin() });
+  });
+
+  app.post('/api/admin/messenger/channels', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    if (!title) {
+      res.status(400).json({ error: 'عنوان کانال رسمی الزامی است.' });
+      return;
+    }
+    const memberIds: number[] = Array.isArray(req.body?.memberIds) && req.body.memberIds.length > 0
+      ? req.body.memberIds.map(Number)
+      : store.listUsers().map((u) => u.id);
+    const adminIds: number[] = Array.isArray(req.body?.adminIds)
+      ? req.body.adminIds.map(Number)
+      : [user.id];
+
+    const channel = store.createGroupOrChannel({
+      type: 'CHANNEL',
+      title,
+      isOfficial: true,
+      createdById: user.id,
+      memberIds,
+      adminIds,
+    });
+    joinUsersToConversationRoom(channel.id, channel.members.map((m) => m.userId));
+    io.emit('conversation:updated', { conversationId: channel.id });
+    res.status(201).json({ conversation: channel });
+  });
+
+  app.put('/api/admin/messenger/conversations/:id/members', requireAuth, requireAdmin, (req, res) => {
+    const convId = Number(req.params.id);
+    const memberIds = Array.isArray(req.body?.memberIds) ? req.body.memberIds.map(Number) : [];
+    const adminIds = Array.isArray(req.body?.adminIds) ? req.body.adminIds.map(Number) : undefined;
+    const updated = store.updateConversationMembers(convId, memberIds, adminIds);
+    if (!updated) {
+      res.status(404).json({ error: 'گفتگو یا کانال یافت نشد.' });
+      return;
+    }
+    joinUsersToConversationRoom(convId, updated.members.map((m) => m.userId));
+    io.emit('conversation:updated', { conversationId: convId });
+    res.json({ conversation: updated });
+  });
+
+  app.delete('/api/admin/messenger/conversations/:id', requireAuth, requireAdmin, (req, res) => {
+    const convId = Number(req.params.id);
+    const deleted = store.deleteConversation(convId);
+    if (!deleted) {
+      res.status(404).json({ error: 'کانال یا گروه یافت نشد.' });
+      return;
+    }
+    io.emit('conversation:deleted', { conversationId: convId });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/messenger/messages/:id', requireAuth, requireAdmin, (req, res) => {
+    const msgId = Number(req.params.id);
+    const result = store.deleteMessage(msgId);
+    if (!result.deleted || !result.conversationId) {
+      res.status(404).json({ error: 'پیام یافت نشد.' });
+      return;
+    }
+    io.to(`conv:${result.conversationId}`).emit('message:deleted', {
+      messageId: msgId,
+      conversationId: result.conversationId,
+    });
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Real-Time Team Messenger Routes
+  // ==========================================
+  app.get('/api/messenger/users', requireAuth, (_req, res) => {
+    const users = store
+      .listUsers()
+      .filter((u) => u.isActive)
+      .map((u) => ({
+        id: u.id,
+        fullName: u.fullName,
+        username: u.username,
+        department: u.department,
+        role: u.role,
+      }));
+    res.json({ users, onlineUserIds: getOnlineUserIds() });
+  });
+
+  app.get('/api/messenger/conversations', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const conversations = store.listConversationsForUser(user.id);
+    res.json({ conversations, onlineUserIds: getOnlineUserIds() });
+  });
+
+  app.post('/api/messenger/conversations/dm', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const targetUserId = Number(req.body?.targetUserId);
+    if (!targetUserId || targetUserId === user.id) {
+      res.status(400).json({ error: 'کاربر مقصد معتبر نیست.' });
+      return;
+    }
+    const target = store.getUserById(targetUserId);
+    if (!target || !target.isActive) {
+      res.status(404).json({ error: 'کاربر مورد نظر یافت نشد.' });
+      return;
+    }
+    const conv = store.findOrCreateDm(user.id, targetUserId);
+    joinUsersToConversationRoom(conv.id, [user.id, targetUserId]);
+    io.to(`user:${user.id}`).to(`user:${targetUserId}`).emit('conversation:updated', { conversationId: conv.id });
+    res.json({ conversation: conv });
+  });
+
+  app.post('/api/messenger/conversations/group', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const type = req.body?.type === 'CHANNEL' ? 'CHANNEL' : 'GROUP';
+    if (type === 'CHANNEL' && user.role !== 'ADMIN' && !user.permissions.createOfficialChannels) {
+      res.status(403).json({ error: 'ایجاد کانال فقط برای مدیران یا کاربران دارای دسترسی کانال مجاز است.' });
+      return;
+    }
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    if (!title) {
+      res.status(400).json({ error: 'عنوان گروه یا کانال را وارد کنید.' });
+      return;
+    }
+    const memberIds: number[] = Array.isArray(req.body?.memberIds) ? req.body.memberIds.map(Number) : [];
+    const conv = store.createGroupOrChannel({
+      type,
+      title,
+      isOfficial: type === 'CHANNEL',
+      createdById: user.id,
+      memberIds: [user.id, ...memberIds],
+      adminIds: [user.id],
+    });
+    joinUsersToConversationRoom(conv.id, conv.members.map((m) => m.userId));
+    for (const m of conv.members) {
+      io.to(`user:${m.userId}`).emit('conversation:updated', { conversationId: conv.id });
+    }
+    res.status(201).json({ conversation: conv });
+  });
+
+  app.put('/api/messenger/conversations/:id/members', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const convId = Number(req.params.id);
+    const conv = store.getConversationById(convId, user.id);
+    if (!conv) {
+      res.status(404).json({ error: 'گفتگو یافت نشد.' });
+      return;
+    }
+    const isConvAdmin = conv.members.some((m) => m.userId === user.id && m.isChannelAdmin);
+    if (user.role !== 'ADMIN' && conv.createdById !== user.id && !isConvAdmin) {
+      res.status(403).json({ error: 'فقط سازنده یا مدیر گروه مجاز به مدیریت اعضا است.' });
+      return;
+    }
+    const memberIds: number[] = Array.isArray(req.body?.memberIds) ? req.body.memberIds.map(Number) : [];
+    const updated = store.updateConversationMembers(convId, Array.from(new Set([conv.createdById, ...memberIds])));
+    if (updated) {
+      joinUsersToConversationRoom(convId, updated.members.map((m) => m.userId));
+      io.emit('conversation:updated', { conversationId: convId });
+    }
+    res.json({ conversation: updated });
+  });
+
+  app.get('/api/messenger/conversations/:id/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const convId = Number(req.params.id);
+    const conv = store.getConversationById(convId, user.id);
+    if (!conv) {
+      res.status(404).json({ error: 'گفتگو یافت نشد.' });
+      return;
+    }
+    const isMember = conv.members.some((m) => m.userId === user.id);
+    if (!isMember && user.role !== 'ADMIN') {
+      res.status(403).json({ error: 'شما عضو این گفتگو نیستید.' });
+      return;
+    }
+    store.markConversationRead(convId, user.id);
+    const messages = store.listMessages(convId);
+    res.json({ messages });
+  });
+
+  app.post(
+    '/api/messenger/conversations/:id/messages',
+    requireAuth,
+    upload.single('attachment'),
+    (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      const convId = Number(req.params.id);
+      const conv = store.getConversationById(convId, user.id);
+      if (!conv) {
+        res.status(404).json({ error: 'گفتگو یافت نشد.' });
+        return;
+      }
+      const member = conv.members.find((m) => m.userId === user.id);
+      if (!member) {
+        res.status(403).json({ error: 'شما عضو این گفتگو نیستید.' });
+        return;
+      }
+      if (conv.type === 'CHANNEL' && user.role !== 'ADMIN' && !member.isChannelAdmin) {
+        res.status(403).json({ error: 'در کانال‌های اطلاع‌رسانی فقط مدیران کانال امکان ارسال پیام دارند.' });
+        return;
+      }
+
+      const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+      const replyToId = req.body?.replyToId ? Number(req.body.replyToId) : null;
+      if (!body && !req.file) {
+        res.status(400).json({ error: 'متن پیام یا فایل پیوست را وارد نمایید.' });
+        return;
+      }
+
+      const message = store.createMessage({
+        conversationId: convId,
+        senderId: user.id,
+        body: body || (req.file ? `فایل پیوست: ${req.file.originalname}` : ''),
+        attachmentUrl: req.file ? `/uploads/${req.file.filename}` : null,
+        attachmentName: req.file ? req.file.originalname : null,
+        attachmentType: req.file ? req.file.mimetype : null,
+        replyToId,
+      });
+
+      io.to(`conv:${convId}`).emit('message:new', { message });
+      for (const m of conv.members) {
+        io.to(`user:${m.userId}`).emit('conversation:updated', { conversationId: convId });
+      }
+      res.status(201).json({ message });
+    },
+  );
+
+  app.post('/api/messenger/conversations/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const convId = Number(req.params.id);
+    store.markConversationRead(convId, user.id);
+    io.to(`user:${user.id}`).emit('conversation:updated', { conversationId: convId });
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Frontend Serving (Vite Dev Middleware or Built dist/)
+  // ==========================================
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(DIST_DIR));
+    app.get('/{*path}', (_req, res) => {
+      res.sendFile(path.join(DIST_DIR, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[SERVER] Unified Persian Office Automation running on http://0.0.0.0:${PORT} (DB: ${store.engine})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[FATAL] Failed to start server:', err);
+  process.exit(1);
+});
