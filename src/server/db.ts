@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import {
+  DEFAULT_SYSTEM_SETTINGS,
   DEFAULT_WORKFLOW_STAGES,
   getDefaultPermissionsForRole,
   type Conversation,
@@ -14,6 +15,7 @@ import {
   type OrderStatus,
   type SmsLog,
   type SmsSettings,
+  type SystemSettings,
   type UserPermissions,
   type UserPublic,
   type UserRole,
@@ -40,6 +42,7 @@ interface JsonDbState {
   };
   users: UserRecord[];
   workflowStages: WorkflowStageConfig[];
+  systemSettings?: SystemSettings;
   smsSettings: SmsSettings;
   smsLogs: SmsLog[];
   orders: Order[];
@@ -106,6 +109,9 @@ export interface DatabaseStore {
     patch: Pick<WorkflowStageConfig, 'title' | 'description' | 'smsEnabled' | 'smsTemplate'>,
   ): WorkflowStageConfig | null;
 
+  getSystemSettings(): SystemSettings;
+  updateSystemSettings(settings: SystemSettings): SystemSettings;
+
   getSmsSettings(): SmsSettings;
   updateSmsSettings(settings: SmsSettings): SmsSettings;
   createSmsLog(entry: Omit<SmsLog, 'id' | 'createdAt'>): SmsLog;
@@ -144,6 +150,7 @@ export interface DatabaseStore {
     adminIds?: number[];
   }): Conversation;
   updateConversationMembers(convId: number, memberIds: number[], adminIds?: number[]): Conversation | null;
+  addUserToOfficialChannels(userId: number): number[];
   deleteConversation(convId: number): boolean;
   listMessages(convId: number): Message[];
   getMessageById(msgId: number): Message | null;
@@ -386,6 +393,16 @@ function createSqliteStore(db: any): DatabaseStore {
       sms_template TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS system_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      system_title TEXT NOT NULL,
+      company_name TEXT NOT NULL,
+      company_subtitle TEXT NOT NULL,
+      company_phone TEXT NOT NULL DEFAULT '',
+      company_address TEXT NOT NULL DEFAULT '',
+      allow_self_registration INTEGER NOT NULL DEFAULT 1
+    );
+
     CREATE TABLE IF NOT EXISTS sms_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -492,6 +509,21 @@ function createSqliteStore(db: any): DatabaseStore {
     for (const s of DEFAULT_WORKFLOW_STAGES) {
       insertStage.run(s.stepKey, s.stepNumber, s.title, s.description, s.smsEnabled ? 1 : 0, s.smsTemplate);
     }
+  }
+
+  const sysRow = db.prepare('SELECT id FROM system_settings WHERE id = 1').get();
+  if (!sysRow) {
+    db.prepare(
+      `INSERT INTO system_settings (id, system_title, company_name, company_subtitle, company_phone, company_address, allow_self_registration)
+       VALUES (1, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      DEFAULT_SYSTEM_SETTINGS.systemTitle,
+      DEFAULT_SYSTEM_SETTINGS.companyName,
+      DEFAULT_SYSTEM_SETTINGS.companySubtitle,
+      DEFAULT_SYSTEM_SETTINGS.companyPhone,
+      DEFAULT_SYSTEM_SETTINGS.companyAddress,
+      DEFAULT_SYSTEM_SETTINGS.allowSelfRegistration ? 1 : 0,
+    );
   }
 
   const smsRow = db.prepare('SELECT id FROM sms_settings WHERE id = 1').get();
@@ -763,6 +795,35 @@ function createSqliteStore(db: any): DatabaseStore {
         .run(patch.title, patch.description, patch.smsEnabled ? 1 : 0, patch.smsTemplate, stepKey);
       if (res.changes === 0) return null;
       return this.getWorkflowStage(stepKey);
+    },
+
+    getSystemSettings() {
+      const r = db.prepare('SELECT * FROM system_settings WHERE id = 1').get();
+      if (!r) return { ...DEFAULT_SYSTEM_SETTINGS };
+      return {
+        systemTitle: r.system_title,
+        companyName: r.company_name,
+        companySubtitle: r.company_subtitle,
+        companyPhone: r.company_phone,
+        companyAddress: r.company_address,
+        allowSelfRegistration: Boolean(r.allow_self_registration),
+      };
+    },
+    updateSystemSettings(settings) {
+      db.prepare(
+        `UPDATE system_settings SET
+          system_title = ?, company_name = ?, company_subtitle = ?,
+          company_phone = ?, company_address = ?, allow_self_registration = ?
+         WHERE id = 1`,
+      ).run(
+        settings.systemTitle,
+        settings.companyName,
+        settings.companySubtitle,
+        settings.companyPhone,
+        settings.companyAddress,
+        settings.allowSelfRegistration ? 1 : 0,
+      );
+      return this.getSystemSettings();
     },
 
     getSmsSettings() {
@@ -1064,6 +1125,21 @@ function createSqliteStore(db: any): DatabaseStore {
       }
       return this.getConversationById(convId);
     },
+    addUserToOfficialChannels(userId) {
+      const channels = db
+        .prepare("SELECT id FROM conversations WHERE type = 'CHANNEL' AND is_official = 1")
+        .all();
+      const insertMember = db.prepare(
+        'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, is_channel_admin, last_read_message_id) VALUES (?, ?, 0, 0)',
+      );
+      const joinedIds: number[] = [];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for (const ch of channels as any[]) {
+        insertMember.run(ch.id, userId);
+        joinedIds.push(ch.id);
+      }
+      return joinedIds;
+    },
     deleteConversation(convId) {
       db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(convId);
       db.prepare('DELETE FROM conversation_members WHERE conversation_id = ?').run(convId);
@@ -1130,7 +1206,11 @@ function createJsonStore(jsonPath: string): DatabaseStore {
   function loadState(): JsonDbState {
     if (fs.existsSync(jsonPath)) {
       const raw = fs.readFileSync(jsonPath, 'utf-8');
-      return JSON.parse(raw) as JsonDbState;
+      const parsed = JSON.parse(raw) as JsonDbState;
+      if (!parsed.systemSettings) {
+        parsed.systemSettings = { ...DEFAULT_SYSTEM_SETTINGS };
+      }
+      return parsed;
     }
     return {
       counters: {
@@ -1144,6 +1224,7 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       },
       users: [],
       workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
+      systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
       smsSettings: {
         isActive: true,
         provider: 'TEST',
@@ -1315,6 +1396,15 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       stage.smsTemplate = patch.smsTemplate;
       persist();
       return stage;
+    },
+
+    getSystemSettings() {
+      return { ...(state.systemSettings || DEFAULT_SYSTEM_SETTINGS) };
+    },
+    updateSystemSettings(settings) {
+      state.systemSettings = { ...settings };
+      persist();
+      return { ...state.systemSettings };
     },
 
     getSmsSettings() {
@@ -1513,6 +1603,19 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       }));
       persist();
       return mapConversation(conv);
+    },
+    addUserToOfficialChannels(userId) {
+      const joinedIds: number[] = [];
+      for (const conv of state.conversations) {
+        if (conv.type === 'CHANNEL' && conv.isOfficial) {
+          if (!conv.members.some((m) => m.userId === userId)) {
+            conv.members.push({ userId, isChannelAdmin: false });
+          }
+          joinedIds.push(conv.id);
+        }
+      }
+      if (joinedIds.length > 0) persist();
+      return joinedIds;
     },
     deleteConversation(convId) {
       const before = state.conversations.length;

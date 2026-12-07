@@ -208,8 +208,62 @@ async function startServer(): Promise<void> {
     res.json({ token, user: publicUser });
   });
 
+  app.post('/api/auth/register', (req, res) => {
+    const sys = store.getSystemSettings();
+    if (!sys.allowSelfRegistration) {
+      res.status(403).json({ error: 'ثبت‌نام عمومی کاربران توسط مدیر سامانه غیرفعال شده است.' });
+      return;
+    }
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+    const rawDept = typeof req.body?.department === 'string' ? req.body.department.trim() : '';
+    const department = rawDept ? rawDept.slice(0, 60) : 'واحد فروش';
+
+    if (fullName.length < 2 || fullName.length > 80) {
+      res.status(400).json({ error: 'نام و نام خانوادگی معتبر وارد نمایید (حداقل ۲ کاراکتر).' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(username)) {
+      res.status(400).json({ error: 'نام کاربری باید بین ۳ تا ۳۲ کاراکتر و شامل حروف انگلیسی، عدد یا . _ - باشد.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 100) {
+      res.status(400).json({ error: 'رمز عبور باید حداقل ۶ کاراکتر باشد.' });
+      return;
+    }
+    if (!/^[0-9+\-\s]{7,20}$/.test(mobile)) {
+      res.status(400).json({ error: 'شماره موبایل معتبر وارد نمایید.' });
+      return;
+    }
+    if (store.getUserAuthByUsername(username)) {
+      res.status(409).json({ error: 'این نام کاربری قبلاً ثبت شده است.' });
+      return;
+    }
+
+    // Security: never accept role/permissions/isActive from public registration
+    const createdUser = store.createUser({
+      fullName,
+      username,
+      password,
+      mobile,
+      role: 'SALES_REP',
+      department,
+      isActive: true,
+      permissions: getDefaultPermissionsForRole('SALES_REP'),
+    });
+    store.addUserToOfficialChannels(createdUser.id);
+    const token = signToken(createdUser);
+    res.status(201).json({ token, user: createdUser });
+  });
+
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ user: req.authUser });
+  });
+
+  app.get('/api/public/settings', (_req, res) => {
+    res.json({ settings: store.getSystemSettings() });
   });
 
   // ==========================================
@@ -238,6 +292,7 @@ async function startServer(): Promise<void> {
         customerSignedAt: order.customerSignedAt,
         createdByName: order.createdByName,
       },
+      systemSettings: store.getSystemSettings(),
     });
   });
 
@@ -996,6 +1051,38 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json({ stage: updated });
+  });
+
+  // System & Company Profile Settings (Admin)
+  app.get('/api/admin/system-settings', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ settings: store.getSystemSettings() });
+  });
+
+  app.put('/api/admin/system-settings', requireAuth, requireAdmin, (req, res) => {
+    const systemTitle = typeof req.body?.systemTitle === 'string' ? req.body.systemTitle.trim() : '';
+    const companyName = typeof req.body?.companyName === 'string' ? req.body.companyName.trim() : '';
+    const companySubtitle = typeof req.body?.companySubtitle === 'string' ? req.body.companySubtitle.trim() : '';
+    const companyPhone = typeof req.body?.companyPhone === 'string' ? req.body.companyPhone.trim() : '';
+    const companyAddress = typeof req.body?.companyAddress === 'string' ? req.body.companyAddress.trim() : '';
+    const allowSelfRegistration = req.body?.allowSelfRegistration !== undefined
+      ? Boolean(req.body.allowSelfRegistration)
+      : true;
+
+    if (!systemTitle || !companyName) {
+      res.status(400).json({ error: 'عنوان سامانه و نام شرکت نمی‌توانند خالی باشند.' });
+      return;
+    }
+
+    const updated = store.updateSystemSettings({
+      systemTitle: systemTitle.slice(0, 100),
+      companyName: companyName.slice(0, 100),
+      companySubtitle: companySubtitle.slice(0, 200),
+      companyPhone: companyPhone.slice(0, 40),
+      companyAddress: companyAddress.slice(0, 250),
+      allowSelfRegistration,
+    });
+    io.emit('system:settings_updated', { settings: updated });
+    res.json({ settings: updated });
   });
 
   // Tab 3: SMS Gateway & Logs

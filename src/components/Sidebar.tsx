@@ -7,12 +7,13 @@ import {
   X,
   Building2,
 } from 'lucide-react';
-import { ROLE_LABELS_FA, toPersianDigits, type UserPublic } from '../shared/workflow';
+import { ROLE_LABELS_FA, toPersianDigits, type SystemSettings, type UserPublic } from '../shared/workflow';
 
 export type ActiveTab = 'workflow' | 'messenger' | 'admin';
 
 interface SidebarProps {
   user: UserPublic;
+  systemSettings: SystemSettings;
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   unreadMessagesCount: number;
@@ -24,6 +25,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   user,
+  systemSettings,
   activeTab,
   onSelectTab,
   unreadMessagesCount,
@@ -68,7 +70,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="w-8 h-8 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
             <Building2 className="w-4 h-4" />
           </div>
-          <span className="text-sm font-bold text-slate-900 truncate">اتوماسیون سازمانی</span>
+          <div className="min-w-0">
+            <div className="text-sm font-bold text-slate-900 truncate">
+              {systemSettings.companyName || systemSettings.systemTitle}
+            </div>
+            {systemSettings.companyName && (
+              <div className="text-[11px] text-slate-500 truncate">{systemSettings.systemTitle}</div>
+            )}
+          </div>
         </div>
         <button
           type="button"

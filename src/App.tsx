@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Menu } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import {
+  DEFAULT_SYSTEM_SETTINGS,
   type Conversation,
   type Message,
   type Order,
+  type SystemSettings,
   type UserPublic,
   type WorkflowStageConfig,
 } from './shared/workflow';
@@ -27,6 +29,7 @@ export default function App() {
   const [user, setUser] = useState<UserPublic | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('workflow');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [systemSettings, setSystemSettings] = useState<SystemSettings>({ ...DEFAULT_SYSTEM_SETTINGS });
 
   // Workflow state
   const [orders, setOrders] = useState<Order[]>([]);
@@ -44,6 +47,22 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    apiRequest<{ settings: SystemSettings }>('/api/public/settings')
+      .then((res) => {
+        if (res.settings) setSystemSettings(res.settings);
+      })
+      .catch(() => {
+        // fallback to defaults
+      });
+  }, []);
+
+  useEffect(() => {
+    document.title = systemSettings.companyName
+      ? `${systemSettings.systemTitle} | ${systemSettings.companyName}`
+      : systemSettings.systemTitle;
+  }, [systemSettings]);
 
   const navigateSpa = useCallback((nextPath: string) => {
     window.history.pushState({}, '', nextPath);
@@ -132,6 +151,12 @@ export default function App() {
       setActiveConvId((prev) => (prev === payload.conversationId ? null : prev));
     });
 
+    socket.on('system:settings_updated', (payload: { settings: SystemSettings }) => {
+      if (payload.settings) {
+        setSystemSettings(payload.settings);
+      }
+    });
+
     return () => {
       socket.disconnect();
     };
@@ -170,6 +195,7 @@ export default function App() {
   if (!token || !user) {
     return (
       <LoginScreen
+        systemSettings={systemSettings}
         onSuccess={(newToken, loggedUser) => {
           setToken(newToken);
           setUser(loggedUser);
@@ -183,6 +209,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 flex">
       <Sidebar
         user={user}
+        systemSettings={systemSettings}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         unreadMessagesCount={unreadMessagesCount}
@@ -209,7 +236,9 @@ export default function App() {
           >
             <Menu className="w-5 h-5" />
           </button>
-          <span className="text-sm font-bold text-slate-900">اتوماسیون سازمانی</span>
+          <span className="text-sm font-bold text-slate-900 truncate">
+            {systemSettings.companyName || systemSettings.systemTitle}
+          </span>
           <span className="text-xs text-slate-500 truncate max-w-[110px]">{user.fullName}</span>
         </header>
 
@@ -256,6 +285,7 @@ export default function App() {
               currentUser={user}
               onWorkflowStagesChanged={setStages}
               onMessengerChanged={() => void fetchConversations(token)}
+              onSystemSettingsChanged={setSystemSettings}
             />
           )}
         </main>

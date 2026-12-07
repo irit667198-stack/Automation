@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_SYSTEM_SETTINGS,
   formatJalaliDateTime,
   getDefaultPermissionsForRole,
   ROLE_LABELS_FA,
@@ -18,6 +19,7 @@ import {
   type SmsLog,
   type SmsProvider,
   type SmsSettings,
+  type SystemSettings,
   type UserPermissions,
   type UserPublic,
   type UserRole,
@@ -25,7 +27,7 @@ import {
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
 
-type AdminTab = 'users' | 'workflow' | 'sms' | 'messenger';
+type AdminTab = 'users' | 'workflow' | 'sms' | 'messenger' | 'system';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
@@ -45,6 +47,7 @@ interface AdminCmsPanelProps {
   currentUser: UserPublic;
   onWorkflowStagesChanged: (stages: WorkflowStageConfig[]) => void;
   onMessengerChanged: () => void;
+  onSystemSettingsChanged: (settings: SystemSettings) => void;
 }
 
 export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
@@ -52,6 +55,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
   currentUser,
   onWorkflowStagesChanged,
   onMessengerChanged,
+  onSystemSettingsChanged,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [notice, setNotice] = useState('');
@@ -91,6 +95,9 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
   const [selectedConvForMod, setSelectedConvForMod] = useState<Conversation | null>(null);
   const [convModMessages, setConvModMessages] = useState<Message[]>([]);
 
+  // Tab 5: System & Company Settings
+  const [systemSettings, setSystemSettings] = useState<SystemSettings>({ ...DEFAULT_SYSTEM_SETTINGS });
+
   async function loadUsers() {
     const res = await apiRequest<{ users: UserPublic[] }>('/api/admin/users', { token });
     setUsers(res.users);
@@ -118,6 +125,12 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     setAdminConvs(res.conversations);
   }
 
+  async function loadSystemSettings() {
+    const res = await apiRequest<{ settings: SystemSettings }>('/api/admin/system-settings', { token });
+    setSystemSettings(res.settings);
+    onSystemSettingsChanged(res.settings);
+  }
+
   useEffect(() => {
     setError('');
     setNotice('');
@@ -127,6 +140,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     if (activeTab === 'messenger') {
       void Promise.all([loadUsers(), loadAdminMessenger()]).catch((e) => setError((e as Error).message));
     }
+    if (activeTab === 'system') void loadSystemSettings().catch((e) => setError((e as Error).message));
   }, [activeTab]);
 
   function openCreateUserModal() {
@@ -321,18 +335,36 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     }
   }
 
+  async function handleSaveSystemSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ settings: SystemSettings }>('/api/admin/system-settings', {
+        method: 'PUT',
+        token,
+        body: systemSettings,
+      });
+      setSystemSettings(res.settings);
+      onSystemSettingsChanged(res.settings);
+      setNotice('مشخصات سامانه و شرکت با موفقیت ذخیره و اعمال شد.');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900">پنل مدیریت جامع و داینامیک (CMS)</h1>
           <p className="text-xs text-slate-500 mt-1">
-            تنظیم ماتریس دسترسی کاربران، شخصی‌سازی مراحل گردش کار، درگاه پیامک و نظارت بر پیام‌رسان
+            تنظیم ماتریس دسترسی کاربران، شخصی‌سازی مراحل گردش کار، درگاه پیامک، مشخصات شرکت و نظارت بر پیام‌رسان
           </p>
         </div>
       </div>
 
-      {/* 4 CMS Tabs */}
+      {/* 5 CMS Tabs */}
       <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
         {(
           [
@@ -340,6 +372,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
             { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
             { id: 'messenger', label: 'مدیریت پیام‌رسان' },
+            { id: 'system', label: 'مشخصات سامانه' },
           ] as { id: AdminTab; label: string }[]
         ).map((t) => (
           <button
@@ -870,6 +903,115 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB 5: System & Company Settings */}
+      {activeTab === 'system' && (
+        <form onSubmit={handleSaveSystemSettings} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 max-w-3xl">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">مشخصات شرکت و تنظیمات عمومی سامانه</h2>
+            <p className="text-xs text-slate-500 mt-1">
+              این اطلاعات در صفحه ورود، منوی کناری، عنوان مرورگر و برگه تایید فاکتور مشتریان نمایش داده می‌شود.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="sys-company-name" className="block text-xs font-medium text-slate-700 mb-1">
+                نام شرکت / سازمان
+              </label>
+              <input
+                id="sys-company-name"
+                type="text"
+                required
+                value={systemSettings.companyName}
+                onChange={(e) => setSystemSettings({ ...systemSettings, companyName: e.target.value })}
+                placeholder="مثلاً: شرکت بازرگانی و فنی پارس"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sys-title" className="block text-xs font-medium text-slate-700 mb-1">
+                عنوان اصلی سامانه
+              </label>
+              <input
+                id="sys-title"
+                type="text"
+                required
+                value={systemSettings.systemTitle}
+                onChange={(e) => setSystemSettings({ ...systemSettings, systemTitle: e.target.value })}
+                placeholder="اتوماسیون اداری و گردش کار فروش"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="sys-subtitle" className="block text-xs font-medium text-slate-700 mb-1">
+                توضیحات کوتاه یا شعار زیرعنوان (صفحه ورود)
+              </label>
+              <input
+                id="sys-subtitle"
+                type="text"
+                value={systemSettings.companySubtitle}
+                onChange={(e) => setSystemSettings({ ...systemSettings, companySubtitle: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sys-phone" className="block text-xs font-medium text-slate-700 mb-1">
+                شماره تماس پشتیبانی / شرکت
+              </label>
+              <input
+                id="sys-phone"
+                type="text"
+                dir="ltr"
+                value={systemSettings.companyPhone}
+                onChange={(e) => setSystemSettings({ ...systemSettings, companyPhone: e.target.value })}
+                placeholder="021-88000000"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sys-address" className="block text-xs font-medium text-slate-700 mb-1">
+                آدرس شرکت
+              </label>
+              <input
+                id="sys-address"
+                type="text"
+                value={systemSettings.companyAddress}
+                onChange={(e) => setSystemSettings({ ...systemSettings, companyAddress: e.target.value })}
+                placeholder="تهران، ..."
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-200">
+            <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={systemSettings.allowSelfRegistration}
+                onChange={(e) =>
+                  setSystemSettings({ ...systemSettings, allowSelfRegistration: e.target.checked })
+                }
+                className="w-4 h-4 rounded border-slate-300 text-blue-700"
+              />
+              <span>امکان ثبت‌نام کاربران جدید در صفحه ورود اصلی فعال باشد</span>
+            </label>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              ذخیره مشخصات سامانه
+            </button>
+          </div>
+        </form>
       )}
 
       {/* User Create/Edit Modal */}

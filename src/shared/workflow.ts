@@ -103,6 +103,24 @@ export interface SmsSettings {
   patternCode: string;
 }
 
+export interface SystemSettings {
+  systemTitle: string;
+  companyName: string;
+  companySubtitle: string;
+  companyPhone: string;
+  companyAddress: string;
+  allowSelfRegistration: boolean;
+}
+
+export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
+  systemTitle: 'اتوماسیون اداری و گردش کار فروش',
+  companyName: 'سازمان نمونه',
+  companySubtitle: 'مدیریت پیش‌فاکتور، امضای دیجیتال مشتری، پیامک و پیام‌رسان',
+  companyPhone: '',
+  companyAddress: '',
+  allowSelfRegistration: true,
+};
+
 export interface SmsLog {
   id: number;
   orderId: number | null;

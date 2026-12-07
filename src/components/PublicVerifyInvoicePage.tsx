@@ -13,6 +13,7 @@ import {
   formatToman,
   STATUS_LABELS_FA,
   type OrderStatus,
+  type SystemSettings,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
 
@@ -42,6 +43,7 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
   onBackToApp,
 }) => {
   const [invoice, setInvoice] = useState<PublicInvoiceData | null>(null);
+  const [companyInfo, setCompanyInfo] = useState<SystemSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [confirmed, setConfirmed] = useState(false);
@@ -56,10 +58,13 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
   useEffect(() => {
     let active = true;
     setLoading(true);
-    apiRequest<{ invoice: PublicInvoiceData }>(`/api/public/invoice/${encodeURIComponent(publicToken)}`)
+    apiRequest<{ invoice: PublicInvoiceData; systemSettings?: SystemSettings }>(
+      `/api/public/invoice/${encodeURIComponent(publicToken)}`,
+    )
       .then((res) => {
         if (!active) return;
         setInvoice(res.invoice);
+        if (res.systemSettings) setCompanyInfo(res.systemSettings);
         setLoadError('');
       })
       .catch((err) => {
@@ -219,6 +224,12 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
         <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-200">
             <div>
+              {companyInfo?.companyName && (
+                <div className="text-xs font-semibold text-blue-700 mb-0.5">
+                  {companyInfo.companyName}
+                  {companyInfo.companyPhone ? ` · ${companyInfo.companyPhone}` : ''}
+                </div>
+              )}
               <h1 className="text-lg sm:text-xl font-bold text-slate-900">
                 تاییدیه و امضای دیجیتال فاکتور فروش
               </h1>
