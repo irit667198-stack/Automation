@@ -1403,7 +1403,19 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(DIST_DIR));
-    app.get('/{*path}', (_req, res) => {
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/uploads/') ||
+        req.path.startsWith('/socket.io/')
+      ) {
+        next();
+        return;
+      }
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   }
