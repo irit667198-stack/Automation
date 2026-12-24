@@ -28,7 +28,7 @@ import {
 } from './src/server/auth.ts';
 import { initializeDatabase } from './src/server/db.ts';
 import { stampFinalInvoicePdf } from './src/server/pdf.ts';
-import { triggerWorkflowSmsAsync } from './src/server/sms.ts';
+import { sendSingleSms, triggerWorkflowSmsAsync } from './src/server/sms.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -1102,6 +1102,53 @@ async function startServer(): Promise<void> {
       patternCode: typeof req.body?.patternCode === 'string' ? req.body.patternCode.trim() : '',
     });
     res.json({ settings });
+  });
+
+  app.post('/api/admin/sms-test', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    const message = (rawMessage || 'این یک پیامک آزمایشی از سامانه اتوماسیون اداری است.').slice(0, 500);
+
+    if (!/^09\d{9}$|^\+?\d{10,15}$/.test(mobile)) {
+      res.status(400).json({ error: 'شماره موبایل گیرنده معتبر نیست (مثال: 09123456789).' });
+      return;
+    }
+
+    const settings = store.getSmsSettings();
+    if (!settings.isActive) {
+      res.status(400).json({ error: 'سرویس پیامک در حال حاضر غیرفعال است. ابتدا تیک فعال‌سازی را ذخیره کنید.' });
+      return;
+    }
+
+    const recipientName = req.authUser?.fullName ? `تست (${req.authUser.fullName})` : 'تست مدیر سیستم';
+    const result = await sendSingleSms({
+      settings,
+      mobile,
+      recipientName,
+      stageKey: 'ADMIN_TEST',
+      message,
+      codeToken: 'TEST-1001',
+    });
+
+    const log = store.createSmsLog({
+      orderId: null,
+      stageKey: 'ADMIN_TEST',
+      recipientMobile: mobile,
+      recipientName,
+      message,
+      provider: settings.provider,
+      status: result.status,
+      providerResponse: result.providerResponse,
+    });
+
+    res.status(result.status === 'FAILED' ? 502 : 200).json({
+      ok: result.status !== 'FAILED',
+      status: result.status,
+      provider: settings.provider,
+      providerResponse: result.providerResponse,
+      log,
+      error: result.status === 'FAILED' ? `ارسال ناموفق: ${result.providerResponse}` : undefined,
+    });
   });
 
   app.get('/api/admin/sms-logs', requireAuth, requireAdmin, (req, res) => {

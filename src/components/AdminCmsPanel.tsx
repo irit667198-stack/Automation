@@ -3,8 +3,10 @@ import {
   AlertCircle,
   CheckCircle2,
   Edit3,
+  Info,
   Plus,
   Search,
+  Send,
   Trash2,
   X,
 } from 'lucide-react';
@@ -88,6 +90,15 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
   });
   const [smsLogs, setSmsLogs] = useState<SmsLog[]>([]);
   const [smsSearch, setSmsSearch] = useState('');
+  const [savedSmsSnapshot, setSavedSmsSnapshot] = useState('');
+  const [testMobile, setTestMobile] = useState('');
+  const [testMessage, setTestMessage] = useState('این یک پیامک آزمایشی از سامانه اتوماسیون اداری است.');
+  const [testSending, setTestSending] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    status: SmsLog['status'];
+    provider: SmsProvider;
+    providerResponse: string;
+  } | null>(null);
 
   // Tab 4: Messenger Moderation
   const [adminConvs, setAdminConvs] = useState<Conversation[]>([]);
@@ -115,6 +126,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
       apiRequest<{ logs: SmsLog[] }>(`/api/admin/sms-logs?q=${encodeURIComponent(search)}`, { token }),
     ]);
     setSmsSettings(settingsRes.settings);
+    setSavedSmsSnapshot(JSON.stringify(settingsRes.settings));
     setSmsLogs(logsRes.logs);
   }
 
@@ -267,16 +279,70 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     setError('');
     setNotice('');
     try {
-      await apiRequest('/api/admin/sms-settings', {
+      const res = await apiRequest<{ settings: SmsSettings }>('/api/admin/sms-settings', {
         method: 'PUT',
         token,
         body: smsSettings,
       });
+      setSmsSettings(res.settings);
+      setSavedSmsSnapshot(JSON.stringify(res.settings));
       setNotice('تنظیمات درگاه پیامک ذخیره شد.');
     } catch (err) {
       setError((err as Error).message);
     }
   }
+
+  async function handleSendTestSms(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setTestResult(null);
+    setTestSending(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        status: SmsLog['status'];
+        provider: SmsProvider;
+        providerResponse: string;
+        log: SmsLog;
+      }>('/api/admin/sms-test', {
+        method: 'POST',
+        token,
+        body: {
+          mobile: testMobile.trim(),
+          message: testMessage.trim(),
+        },
+      });
+      setTestResult({
+        status: res.status,
+        provider: res.provider,
+        providerResponse: res.providerResponse,
+      });
+      setSmsLogs((prev) => [res.log, ...prev]);
+      setNotice(
+        res.status === 'SENT_TEST'
+          ? 'پیامک آزمایشی در حالت کنسول/تست ثبت شد.'
+          : 'پیامک آزمایشی با موفقیت به درگاه ارسال شد.',
+      );
+    } catch (err) {
+      const msg = (err as Error).message || 'خطا در ارسال پیامک آزمایشی.';
+      setTestResult({
+        status: 'FAILED',
+        provider: smsSettings.provider,
+        providerResponse: msg,
+      });
+      void apiRequest<{ logs: SmsLog[] }>(`/api/admin/sms-logs?q=${encodeURIComponent(smsSearch)}`, {
+        token,
+      })
+        .then((r) => setSmsLogs(r.logs))
+        .catch(() => undefined);
+    } finally {
+      setTestSending(false);
+    }
+  }
+
+  const hasUnsavedSmsChanges =
+    savedSmsSnapshot !== '' && savedSmsSnapshot !== JSON.stringify(smsSettings);
 
   async function handleCreateOfficialChannel(e: React.FormEvent) {
     e.preventDefault();
@@ -652,16 +718,28 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
 
               <div>
                 <label htmlFor="sms-pattern" className="block text-xs font-medium text-slate-700 mb-1">
-                  کد الگو / پترن (Pattern Code)
+                  کد الگو / پترن (اختیاری)
                 </label>
                 <input
                   id="sms-pattern"
                   type="text"
-                  dir="ltr"
+                  dir={smsSettings.patternCode ? 'ltr' : 'rtl'}
                   value={smsSettings.patternCode}
                   onChange={(e) => setSmsSettings({ ...smsSettings, patternCode: e.target.value })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                  placeholder={
+                    smsSettings.provider === 'KAVENEGAR'
+                      ? 'مثلاً: office-notify'
+                      : smsSettings.provider === 'MELIPAYAMAK'
+                        ? 'مثلاً: 123456'
+                        : 'خالی = ارسال مستقیم متن'
+                  }
+                  className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-lg ${
+                    smsSettings.patternCode ? 'font-mono text-left' : 'text-right'
+                  }`}
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  خالی بگذارید تا متن کامل از خط ارسال‌کننده فرستاده شود.
+                </p>
               </div>
 
               <div>
@@ -693,12 +771,141 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
               </div>
             </div>
 
+            {/* Pattern Code Guide */}
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2.5 text-xs text-slate-700">
+              <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                <Info className="w-4 h-4 text-blue-700 shrink-0" />
+                <span>راهنمای کد الگو / پترن پیامک</span>
+              </div>
+              <ul className="space-y-1.5 pr-4 list-disc leading-relaxed">
+                <li>
+                  <span className="font-semibold text-slate-900">بدون کد الگو (خالی):</span>{' '}
+                  متن کامل فارسی تنظیم‌شده در تب «مدیریت مراحل گردش کار» مستقیماً از طریق شماره خط ارسال‌کننده فرستاده می‌شود (مناسب خطوط خدماتی اختصاصی).
+                </li>
+                <li>
+                  <span className="font-semibold text-slate-900">کاوه‌نگار (Kavenegar):</span>{' '}
+                  نام انگلیسی الگوی تاییدشده در پنل کاوه‌نگار (بخش اعتبارسنجی / Lookup) را وارد کنید. سامانه مقدار{' '}
+                  <code className="inline-block px-1 py-0.5 bg-white border border-slate-200 rounded font-mono text-[11px]" dir="ltr">
+                    %token
+                  </code>{' '}
+                  را برابر کد سفارش/فاکتور (بدون فاصله) و{' '}
+                  <code className="inline-block px-1 py-0.5 bg-white border border-slate-200 rounded font-mono text-[11px]" dir="ltr">
+                    %token20
+                  </code>{' '}
+                  را برابر متن پیام ارسال می‌کند. نمونه متن الگو:{' '}
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded">
+                    <span>اطلاع‌رسانی سامانه</span>
+                    <code className="font-mono text-[11px]" dir="ltr">%token</code>
+                    <span>:</span>
+                    <code className="font-mono text-[11px]" dir="ltr">%token20</code>
+                  </span>
+                </li>
+                <li>
+                  <span className="font-semibold text-slate-900">ملی‌پیامک (Melipayamak):</span>{' '}
+                  شناسه عددی الگوی تاییدشده (<code className="font-mono text-[11px]" dir="ltr">bodyId</code>) در بخش «وب‌سرویس خدماتی» را وارد کنید. سامانه کل متن پیام را به‌عنوان متغیر{' '}
+                  <code className="inline-block px-1 py-0.5 bg-white border border-slate-200 rounded font-mono text-[11px]" dir="ltr">
+                    {'{0}'}
+                  </code>{' '}
+                  ارسال می‌کند. نمونه متن الگو:{' '}
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded">
+                    <span>اطلاع‌رسانی سامانه:</span>
+                    <code className="font-mono text-[11px]" dir="ltr">{'{0}'}</code>
+                  </span>
+                </li>
+              </ul>
+            </div>
+
             <div className="flex justify-end">
               <button
                 type="submit"
                 className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
                 ذخیره تنظیمات درگاه
+              </button>
+            </div>
+          </form>
+
+          {/* Test SMS Card */}
+          <form onSubmit={handleSendTestSms} className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">ارسال پیامک آزمایشی (تست درگاه)</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  برای اطمینان از صحت کلید API، شماره خط یا کد الگو، یک پیامک تست به شماره دلخواه ارسال کنید.
+                </p>
+              </div>
+              {hasUnsavedSmsChanges && (
+                <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                  تغییرات ذخیره نشده — تست با آخرین تنظیمات ذخیره‌شده انجام می‌شود.
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="sms-test-mobile" className="block text-xs font-medium text-slate-700 mb-1">
+                  شماره موبایل گیرنده تست
+                </label>
+                <input
+                  id="sms-test-mobile"
+                  type="tel"
+                  dir="ltr"
+                  required
+                  value={testMobile}
+                  onChange={(e) => setTestMobile(e.target.value)}
+                  placeholder="09123456789"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label htmlFor="sms-test-message" className="block text-xs font-medium text-slate-700 mb-1">
+                  متن پیامک تست
+                </label>
+                <input
+                  id="sms-test-message"
+                  type="text"
+                  required
+                  maxLength={500}
+                  value={testMessage}
+                  onChange={(e) => setTestMessage(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            {testResult && (
+              <div
+                role={testResult.status === 'FAILED' ? 'alert' : 'status'}
+                className={`p-3 rounded-lg border text-xs space-y-1 ${
+                  testResult.status === 'FAILED'
+                    ? 'bg-red-50 border-red-200 text-red-800'
+                    : testResult.status === 'SENT'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-blue-50 border-blue-200 text-blue-800'
+                }`}
+              >
+                <div className="font-bold">
+                  {testResult.status === 'SENT_TEST'
+                    ? 'نتیجه: ثبت‌شده در حالت آزمایشی (Console Mode)'
+                    : testResult.status === 'SENT'
+                      ? 'نتیجه: ارسال موفق به درگاه پیامک'
+                      : 'نتیجه: خطا در ارسال پیامک'}
+                </div>
+                <div className="font-mono text-[11px] break-all opacity-90" dir="ltr">
+                  {testResult.providerResponse}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={testSending}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{testSending ? 'در حال ارسال...' : 'ارسال پیامک تست'}</span>
               </button>
             </div>
           </form>
@@ -761,7 +968,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                           {log.recipientMobile}
                         </td>
                         <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                          {log.stageKey}
+                          {log.stageKey === 'ADMIN_TEST' ? 'تست مدیر (ADMIN_TEST)' : log.stageKey}
                         </td>
                         <td className="py-2.5 px-3 text-slate-700 max-w-md">{log.message}</td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
@@ -771,14 +978,18 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                                 ? 'text-red-700'
                                 : log.status === 'SENT'
                                   ? 'text-emerald-700'
-                                  : 'text-blue-700'
+                                  : log.status === 'SKIPPED'
+                                    ? 'text-slate-500'
+                                    : 'text-blue-700'
                             }`}
                           >
                             {log.status === 'SENT_TEST'
                               ? 'آزمایشی (ثبت‌شده)'
                               : log.status === 'SENT'
                                 ? 'ارسال موفق'
-                                : 'خطا'}
+                                : log.status === 'SKIPPED'
+                                  ? 'ردشده'
+                                  : 'خطا'}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 tabular-nums text-slate-500 whitespace-nowrap">
