@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Menu } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import {
+  canViewInvoiceArchive,
   DEFAULT_SYSTEM_SETTINGS,
   type Conversation,
   type Message,
@@ -12,6 +13,7 @@ import {
 } from './shared/workflow';
 import { apiRequest } from './utils/api';
 import { AdminCmsPanel } from './components/AdminCmsPanel';
+import { InvoiceArchiveView } from './components/InvoiceArchiveView';
 import { LoginScreen } from './components/LoginScreen';
 import { MessengerView } from './components/MessengerView';
 import { PublicVerifyInvoicePage } from './components/PublicVerifyInvoicePage';
@@ -199,7 +201,7 @@ export default function App() {
         onSuccess={(newToken, loggedUser) => {
           setToken(newToken);
           setUser(loggedUser);
-          setActiveTab('workflow');
+          setActiveTab(loggedUser.role === 'INVOICE_AUDITOR' ? 'invoices' : 'workflow');
         }}
       />
     );
@@ -279,6 +281,16 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'invoices' && canViewInvoiceArchive(user) && (
+            <InvoiceArchiveView
+              token={token}
+              user={user}
+              standalone
+              onOrderUpdated={handleOrderUpdated}
+              onOpenPublicVerify={(pubToken) => navigateSpa(`/verify-invoice/${pubToken}`)}
+            />
+          )}
+
           {activeTab === 'admin' && user.role === 'ADMIN' && (
             <AdminCmsPanel
               token={token}
@@ -286,6 +298,8 @@ export default function App() {
               onWorkflowStagesChanged={setStages}
               onMessengerChanged={() => void fetchConversations(token)}
               onSystemSettingsChanged={setSystemSettings}
+              onOrderUpdated={handleOrderUpdated}
+              onOpenPublicVerify={(pubToken) => navigateSpa(`/verify-invoice/${pubToken}`)}
             />
           )}
         </main>

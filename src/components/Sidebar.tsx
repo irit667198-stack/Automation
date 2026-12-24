@@ -1,15 +1,22 @@
 import React from 'react';
 import {
   ClipboardList,
+  FileSearch,
   LogOut,
   MessageSquare,
   Settings2,
   X,
   Building2,
 } from 'lucide-react';
-import { ROLE_LABELS_FA, toPersianDigits, type SystemSettings, type UserPublic } from '../shared/workflow';
+import {
+  canViewInvoiceArchive,
+  ROLE_LABELS_FA,
+  toPersianDigits,
+  type SystemSettings,
+  type UserPublic,
+} from '../shared/workflow';
 
-export type ActiveTab = 'workflow' | 'messenger' | 'admin';
+export type ActiveTab = 'workflow' | 'messenger' | 'invoices' | 'admin';
 
 interface SidebarProps {
   user: UserPublic;
@@ -54,6 +61,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: <MessageSquare className="w-4 h-4 shrink-0" />,
       count: unreadMessagesCount,
       visible: true,
+    },
+    {
+      id: 'invoices',
+      label: 'نظارت بر فاکتورها',
+      icon: <FileSearch className="w-4 h-4 shrink-0" />,
+      visible: user.role !== 'ADMIN' && canViewInvoiceArchive(user),
     },
     {
       id: 'admin',

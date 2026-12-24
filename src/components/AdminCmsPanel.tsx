@@ -18,6 +18,7 @@ import {
   toPersianDigits,
   type Conversation,
   type Message,
+  type Order,
   type SmsLog,
   type SmsProvider,
   type SmsSettings,
@@ -28,8 +29,9 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { InvoiceArchiveView } from './InvoiceArchiveView';
 
-type AdminTab = 'users' | 'workflow' | 'sms' | 'messenger' | 'system';
+type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'system';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
@@ -40,6 +42,7 @@ const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'warehouseDispatch', label: 'کاربر مجاز ارسال به انبار (پس از تایید مشتری)' },
   { key: 'warehouseFulfillment', label: 'اقدام و تکمیل انبار' },
   { key: 'createOfficialChannels', label: 'ایجاد کانال‌های رسمی' },
+  { key: 'viewInvoiceArchive', label: 'مشاهده و نظارت بر بایگانی فاکتورها' },
 ];
 
 const SMS_VARIABLES = ['{customer}', '{invoice_no}', '{link}', '{amount}', '{order_id}'];
@@ -50,6 +53,8 @@ interface AdminCmsPanelProps {
   onWorkflowStagesChanged: (stages: WorkflowStageConfig[]) => void;
   onMessengerChanged: () => void;
   onSystemSettingsChanged: (settings: SystemSettings) => void;
+  onOrderUpdated: (order: Order) => void;
+  onOpenPublicVerify: (publicToken: string) => void;
 }
 
 export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
@@ -58,6 +63,8 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
   onWorkflowStagesChanged,
   onMessengerChanged,
   onSystemSettingsChanged,
+  onOrderUpdated,
+  onOpenPublicVerify,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [notice, setNotice] = useState('');
@@ -430,11 +437,12 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       </div>
 
-      {/* 5 CMS Tabs */}
+      {/* 6 CMS Tabs */}
       <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
         {(
           [
             { id: 'users', label: 'کاربران و دسترسی‌ها' },
+            { id: 'invoices', label: 'بایگانی و نظارت فاکتورها' },
             { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
             { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
             { id: 'messenger', label: 'مدیریت پیام‌رسان' },
@@ -522,17 +530,22 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                         {u.isActive ? 'فعال' : 'غیرفعال'}
                       </div>
                     </td>
-                    {PERMISSION_LABELS.map((p) => (
-                      <td key={p.key} className="py-3 px-2 text-center">
-                        <input
-                          type="checkbox"
-                          aria-label={`${p.label} برای ${u.fullName}`}
-                          checked={u.permissions[p.key]}
-                          onChange={() => void handleTogglePermissionInline(u, p.key)}
-                          className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
-                        />
-                      </td>
-                    ))}
+                    {PERMISSION_LABELS.map((p) => {
+                      const lockedForAdmin = u.role === 'ADMIN' && p.key === 'viewInvoiceArchive';
+                      return (
+                        <td key={p.key} className="py-3 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`${p.label} برای ${u.fullName}`}
+                            checked={lockedForAdmin ? true : u.permissions[p.key]}
+                            disabled={lockedForAdmin}
+                            title={lockedForAdmin ? 'مدیر سیستم همیشه به بایگانی فاکتورها دسترسی دارد' : undefined}
+                            onChange={() => void handleTogglePermissionInline(u, p.key)}
+                            className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                          />
+                        </td>
+                      );
+                    })}
                     <td className="py-3 px-3 whitespace-nowrap text-left">
                       <div className="inline-flex items-center gap-1.5">
                         <button
@@ -561,6 +574,16 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {/* TAB: Invoice Archive & Monitoring */}
+      {activeTab === 'invoices' && (
+        <InvoiceArchiveView
+          token={token}
+          user={currentUser}
+          onOrderUpdated={onOrderUpdated}
+          onOpenPublicVerify={onOpenPublicVerify}
+        />
       )}
 
       {/* TAB 2: Dynamic Workflow CMS */}

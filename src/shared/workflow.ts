@@ -4,7 +4,18 @@ export type UserRole =
   | 'SALES_MANAGER'
   | 'FINANCE'
   | 'DISPATCHER'
-  | 'WAREHOUSE';
+  | 'WAREHOUSE'
+  | 'INVOICE_AUDITOR';
+
+export const VALID_USER_ROLES: readonly UserRole[] = [
+  'ADMIN',
+  'SALES_REP',
+  'SALES_MANAGER',
+  'FINANCE',
+  'DISPATCHER',
+  'WAREHOUSE',
+  'INVOICE_AUDITOR',
+] as const;
 
 export interface UserPermissions {
   createProforma: boolean;
@@ -15,6 +26,7 @@ export interface UserPermissions {
   warehouseDispatch: boolean;
   warehouseFulfillment: boolean;
   createOfficialChannels: boolean;
+  viewInvoiceArchive: boolean;
 }
 
 export interface UserPublic {
@@ -179,6 +191,7 @@ export const ROLE_LABELS_FA: Record<UserRole, string> = {
   FINANCE: 'واحد مالی',
   DISPATCHER: 'مسئول ارسال به انبار',
   WAREHOUSE: 'سرپرست انبار',
+  INVOICE_AUDITOR: 'ناظر فاکتورها',
 };
 
 export const STATUS_LABELS_FA: Record<OrderStatus, string> = {
@@ -400,6 +413,17 @@ export function formatJalaliDateTime(iso: string | null | undefined): string {
   }).format(date);
 }
 
+export function canViewInvoiceArchive(
+  user: Pick<UserPublic, 'role' | 'permissions' | 'isActive'>,
+): boolean {
+  if (!user.isActive) return false;
+  return (
+    user.role === 'ADMIN' ||
+    user.role === 'INVOICE_AUDITOR' ||
+    Boolean(user.permissions?.viewInvoiceArchive)
+  );
+}
+
 export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
   switch (role) {
     case 'ADMIN':
@@ -412,6 +436,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: true,
         warehouseFulfillment: true,
         createOfficialChannels: true,
+        viewInvoiceArchive: true,
       };
     case 'SALES_REP':
       return {
@@ -423,6 +448,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: false,
         warehouseFulfillment: false,
         createOfficialChannels: false,
+        viewInvoiceArchive: false,
       };
     case 'SALES_MANAGER':
       return {
@@ -434,6 +460,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: false,
         warehouseFulfillment: false,
         createOfficialChannels: true,
+        viewInvoiceArchive: false,
       };
     case 'FINANCE':
       return {
@@ -445,6 +472,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: false,
         warehouseFulfillment: false,
         createOfficialChannels: false,
+        viewInvoiceArchive: false,
       };
     case 'DISPATCHER':
       return {
@@ -456,6 +484,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: true,
         warehouseFulfillment: false,
         createOfficialChannels: false,
+        viewInvoiceArchive: false,
       };
     case 'WAREHOUSE':
       return {
@@ -467,6 +496,19 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         warehouseDispatch: false,
         warehouseFulfillment: true,
         createOfficialChannels: false,
+        viewInvoiceArchive: false,
+      };
+    case 'INVOICE_AUDITOR':
+      return {
+        createProforma: false,
+        approveProforma: false,
+        approveFinance: false,
+        finalSalesApproval: false,
+        sendCustomerLink: false,
+        warehouseDispatch: false,
+        warehouseFulfillment: false,
+        createOfficialChannels: false,
+        viewInvoiceArchive: true,
       };
   }
 }

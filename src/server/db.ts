@@ -116,6 +116,7 @@ export interface DatabaseStore {
   updateSmsSettings(settings: SmsSettings): SmsSettings;
   createSmsLog(entry: Omit<SmsLog, 'id' | 'createdAt'>): SmsLog;
   listSmsLogs(search?: string): SmsLog[];
+  listOrderSmsLogs(): SmsLog[];
 
   listOrders(): Order[];
   getOrderById(id: number): Order | null;
@@ -171,9 +172,26 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function normalizeUserPermissions(role: UserRole, raw: Partial<UserPermissions> | null | undefined): UserPermissions {
+  const defaults = getDefaultPermissionsForRole(role);
+  return {
+    ...defaults,
+    ...(raw || {}),
+    viewInvoiceArchive:
+      role === 'ADMIN'
+        ? true
+        : typeof raw?.viewInvoiceArchive === 'boolean'
+          ? raw.viewInvoiceArchive
+          : defaults.viewInvoiceArchive,
+  };
+}
+
 function sanitizeUser(row: UserRecord): UserPublic {
   const { passwordHash: _ignored, ...rest } = row;
-  return rest;
+  return {
+    ...rest,
+    permissions: normalizeUserPermissions(rest.role, rest.permissions),
+  };
 }
 
 export async function initializeDatabase(dataDir: string, uploadsDir: string): Promise<DatabaseStore> {
@@ -553,7 +571,7 @@ function createSqliteStore(db: any): DatabaseStore {
       role: row.role as UserRole,
       department: row.department,
       isActive: Boolean(row.is_active),
-      permissions: JSON.parse(row.permissions_json) as UserPermissions,
+      permissions: normalizeUserPermissions(row.role as UserRole, JSON.parse(row.permissions_json) as Partial<UserPermissions>),
       createdAt: row.created_at,
     };
   }
@@ -885,6 +903,24 @@ function createSqliteStore(db: any): DatabaseStore {
             )
             .all(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
         : db.prepare('SELECT * FROM sms_logs ORDER BY id DESC LIMIT 200').all();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => ({
+        id: r.id,
+        orderId: r.order_id,
+        stageKey: r.stage_key,
+        recipientMobile: r.recipient_mobile,
+        recipientName: r.recipient_name,
+        message: r.message,
+        provider: r.provider,
+        status: r.status,
+        providerResponse: r.provider_response,
+        createdAt: r.created_at,
+      }));
+    },
+    listOrderSmsLogs() {
+      const rows = db
+        .prepare('SELECT * FROM sms_logs WHERE order_id IS NOT NULL ORDER BY id DESC LIMIT 2000')
+        .all();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       return rows.map((r: any) => ({
         id: r.id,
@@ -1438,6 +1474,9 @@ function createJsonStore(jsonPath: string): DatabaseStore {
           )
         : state.smsLogs;
       return filtered.slice(0, 200);
+    },
+    listOrderSmsLogs() {
+      return state.smsLogs.filter((l) => l.orderId !== null).slice(0, 2000);
     },
 
     listOrders() {

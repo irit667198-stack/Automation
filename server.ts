@@ -12,6 +12,7 @@ import {
   getDefaultPermissionsForRole,
   getNextStatus,
   ROLE_LABELS_FA,
+  VALID_USER_ROLES,
   type FulfillmentType,
   type PaymentType,
   type SmsProvider,
@@ -19,8 +20,13 @@ import {
   type UserRole,
 } from './src/shared/workflow.ts';
 import {
+  buildInvoiceReportRows,
+  computeInvoiceReportSummary,
+} from './src/shared/invoiceArchive.ts';
+import {
   createAuthMiddleware,
   requireAdmin,
+  requireInvoiceReportAccess,
   signToken,
   verifyPassword,
   verifyToken,
@@ -928,6 +934,48 @@ async function startServer(): Promise<void> {
   // ==========================================
   // Admin CMS Panel Routes
   // ==========================================
+  function sanitizePermissionsPatch(
+    base: UserPermissions,
+    raw: unknown,
+  ): UserPermissions {
+    const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      createProforma: typeof src.createProforma === 'boolean' ? src.createProforma : base.createProforma,
+      approveProforma: typeof src.approveProforma === 'boolean' ? src.approveProforma : base.approveProforma,
+      approveFinance: typeof src.approveFinance === 'boolean' ? src.approveFinance : base.approveFinance,
+      finalSalesApproval: typeof src.finalSalesApproval === 'boolean' ? src.finalSalesApproval : base.finalSalesApproval,
+      sendCustomerLink: typeof src.sendCustomerLink === 'boolean' ? src.sendCustomerLink : base.sendCustomerLink,
+      warehouseDispatch: typeof src.warehouseDispatch === 'boolean' ? src.warehouseDispatch : base.warehouseDispatch,
+      warehouseFulfillment:
+        typeof src.warehouseFulfillment === 'boolean' ? src.warehouseFulfillment : base.warehouseFulfillment,
+      createOfficialChannels:
+        typeof src.createOfficialChannels === 'boolean' ? src.createOfficialChannels : base.createOfficialChannels,
+      viewInvoiceArchive:
+        typeof src.viewInvoiceArchive === 'boolean' ? src.viewInvoiceArchive : base.viewInvoiceArchive,
+    };
+  }
+
+  // Invoice Archive & Monitoring Report (Admin, INVOICE_AUDITOR, or viewInvoiceArchive permission)
+  app.get('/api/admin/invoices-report', requireAuth, requireInvoiceReportAccess, (_req, res) => {
+    const orders = store.listOrders();
+    const smsLogs = store.listOrderSmsLogs();
+    const rows = buildInvoiceReportRows(orders, smsLogs);
+    const summary = computeInvoiceReportSummary(rows);
+    const salesRepMap = new Map<number, string>();
+    for (const order of orders) {
+      if (!salesRepMap.has(order.createdById)) {
+        salesRepMap.set(order.createdById, order.createdByName);
+      }
+    }
+    const salesReps = Array.from(salesRepMap.entries()).map(([id, fullName]) => ({ id, fullName }));
+    res.json({
+      rows,
+      summary,
+      salesReps,
+      stages: store.listWorkflowStages(),
+    });
+  });
+
   app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
     res.json({ users: store.listUsers() });
   });
@@ -937,13 +985,13 @@ async function startServer(): Promise<void> {
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
-    const role = (req.body?.role as UserRole) || 'SALES_REP';
+    const rawRole = typeof req.body?.role === 'string' ? req.body.role : 'SALES_REP';
+    const role: UserRole = (VALID_USER_ROLES as readonly string[]).includes(rawRole)
+      ? (rawRole as UserRole)
+      : 'SALES_REP';
     const department = typeof req.body?.department === 'string' ? req.body.department.trim() : ROLE_LABELS_FA[role];
     const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true;
-    const permissions: UserPermissions = {
-      ...getDefaultPermissionsForRole(role),
-      ...(req.body?.permissions || {}),
-    };
+    const permissions = sanitizePermissionsPatch(getDefaultPermissionsForRole(role), req.body?.permissions);
 
     if (!fullName || !username || !password || !mobile) {
       res.status(400).json({ error: 'نام کامل، نام کاربری، رمز عبور و شماره موبایل الزامی هستند.' });
@@ -978,14 +1026,14 @@ async function startServer(): Promise<void> {
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : existing.username;
     const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
     const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : existing.mobile;
-    const role = (req.body?.role as UserRole) || existing.role;
+    const rawRole = typeof req.body?.role === 'string' ? req.body.role : existing.role;
+    const role: UserRole = (VALID_USER_ROLES as readonly string[]).includes(rawRole)
+      ? (rawRole as UserRole)
+      : existing.role;
     const department =
       typeof req.body?.department === 'string' ? req.body.department.trim() : existing.department;
     const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : existing.isActive;
-    const permissions: UserPermissions = {
-      ...existing.permissions,
-      ...(req.body?.permissions || {}),
-    };
+    const permissions = sanitizePermissionsPatch(existing.permissions, req.body?.permissions);
 
     if (id === req.authUser!.id && (!isActive || role !== 'ADMIN')) {
       res.status(400).json({ error: 'نمی‌توانید حساب مدیر فعلی خود را غیرفعال یا نقش آن را تغییر دهید.' });
