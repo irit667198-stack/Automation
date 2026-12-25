@@ -1,4 +1,4 @@
-import { STATUS_LABELS_FA, type Order, type OrderStatus, type SmsLog } from './workflow';
+import { STATUS_LABELS_FA, type Order, type OrderStatus, type SmsLog } from './workflow.ts';
 
 export type InvoiceArchiveFilter =
   | 'ALL'
