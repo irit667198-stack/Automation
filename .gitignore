@@ -4,6 +4,7 @@ dist/
 coverage/
 data/
 uploads/
+backups/
 .playwright-cli/
 .DS_Store
 *.log

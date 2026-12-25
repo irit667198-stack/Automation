@@ -30,8 +30,17 @@ import {
   normalizeDomainInput,
 } from './src/shared/domainSsl.ts';
 import {
+  evaluateScheduledBackupSlot,
+  normalizeCloudPrefix,
+  normalizeScheduleTimes,
+  toPublicBackupSettings,
+  validateCloudUrl,
+  type BackupCloudProvider,
+} from './src/shared/backup.ts';
+import {
   createAuthMiddleware,
   requireAdmin,
+  requireBackupAccess,
   requireInvoiceReportAccess,
   signToken,
   verifyPassword,
@@ -43,16 +52,23 @@ import {
   checkDomainDnsAndTls,
   provisionDomainSslOnServer,
 } from './src/server/domainSslService.ts';
+import {
+  resolveSafeBackupPath,
+  runSystemBackup,
+  testCloudBackupUpload,
+} from './src/server/backupService.ts';
 import { stampFinalInvoicePdf } from './src/server/pdf.ts';
 import { sendSingleSms, triggerWorkflowSmsAsync } from './src/server/sms.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
 function resolveBaseUrl(req: express.Request): string {
   const configured = process.env.APP_BASE_URL?.trim();
@@ -971,6 +987,8 @@ async function startServer(): Promise<void> {
         typeof src.createOfficialChannels === 'boolean' ? src.createOfficialChannels : base.createOfficialChannels,
       viewInvoiceArchive:
         typeof src.viewInvoiceArchive === 'boolean' ? src.viewInvoiceArchive : base.viewInvoiceArchive,
+      manageBackups:
+        typeof src.manageBackups === 'boolean' ? src.manageBackups : base.manageBackups,
     };
   }
 
@@ -1256,6 +1274,184 @@ async function startServer(): Promise<void> {
       settings: saved,
       activeBaseUrl: getActiveBaseUrl(req),
     });
+  });
+
+  // ==========================================
+  // Backup & Restore Routes (Admin + delegated manageBackups users)
+  // ==========================================
+  app.get('/api/backups', requireAuth, requireBackupAccess, (_req, res) => {
+    const settings = store.getBackupSettings();
+    const backups = store.listBackupRecords();
+    const localFiles = backups.filter((b) => b.localSaved && !b.localDeleted);
+    const totalLocalBytes = localFiles.reduce((sum, b) => sum + (b.sizeBytes || 0), 0);
+    const latestSuccess = backups.find((b) => b.status === 'SUCCESS' || b.status === 'PARTIAL') ?? null;
+
+    res.json({
+      backups,
+      summary: {
+        totalCount: backups.length,
+        localCount: localFiles.length,
+        totalLocalBytes,
+        latestSuccessAt: latestSuccess?.createdAt ?? null,
+        latestStatus: backups[0]?.status ?? null,
+        autoEnabled: settings.autoEnabled,
+        scheduleTimes: settings.scheduleTimes,
+        timezone: settings.timezone,
+        cloudProvider: settings.cloudProvider,
+        saveLocal: settings.saveLocal,
+        includeUploads: settings.includeUploads,
+        retentionCount: settings.retentionCount,
+      },
+    });
+  });
+
+  app.post('/api/backups/run', requireAuth, requireBackupAccess, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const record = await runSystemBackup({
+      store,
+      backupsDir: BACKUPS_DIR,
+      uploadsDir: UPLOADS_DIR,
+      triggerType: 'MANUAL',
+      createdById: user.id,
+      createdByName: user.fullName,
+    });
+    res.status(record.status === 'FAILED' ? 500 : 201).json({
+      backup: record,
+      error: record.status === 'FAILED' ? record.errorMessage || 'تهیه بکاپ با خطا مواجه شد.' : undefined,
+    });
+  });
+
+  app.get('/api/backups/:filename/download', requireAuth, requireBackupAccess, (req, res) => {
+    const safePath = resolveSafeBackupPath(BACKUPS_DIR, String(req.params.filename || ''));
+    if (!safePath) {
+      res.status(400).json({ error: 'نام فایل بکاپ نامعتبر است.' });
+      return;
+    }
+    if (!fs.existsSync(safePath)) {
+      res.status(404).json({ error: 'فایل بکاپ روی سرور یافت نشد (ممکن است طبق سیاست نگهداری پاک شده باشد).' });
+      return;
+    }
+    res.download(safePath, path.basename(safePath));
+  });
+
+  app.get('/api/admin/backup-settings', requireAuth, requireAdmin, (_req, res) => {
+    res.json({ settings: toPublicBackupSettings(store.getBackupSettings()) });
+  });
+
+  app.put('/api/admin/backup-settings', requireAuth, requireAdmin, (req, res) => {
+    const current = store.getBackupSettings();
+    const autoEnabled = Boolean(req.body?.autoEnabled);
+    const scheduleTimes = normalizeScheduleTimes(req.body?.scheduleTimes);
+    const timezone = req.body?.timezone === 'UTC' ? 'UTC' : 'Asia/Tehran';
+    const rawRetention = Number(req.body?.retentionCount);
+    const retentionCount = Number.isFinite(rawRetention)
+      ? Math.max(1, Math.min(200, Math.floor(rawRetention)))
+      : current.retentionCount;
+    const includeUploads =
+      req.body?.includeUploads !== undefined ? Boolean(req.body.includeUploads) : current.includeUploads;
+    const saveLocal = req.body?.saveLocal !== undefined ? Boolean(req.body.saveLocal) : current.saveLocal;
+
+    const rawProvider = req.body?.cloudProvider;
+    const cloudProvider: BackupCloudProvider =
+      rawProvider === 'S3_COMPATIBLE' || rawProvider === 'WEBDAV' ? rawProvider : 'NONE';
+
+    if (autoEnabled && scheduleTimes.length === 0) {
+      res.status(400).json({ error: 'برای فعال‌سازی بکاپ خودکار، حداقل یک ساعت معتبر (HH:MM) اضافه کنید.' });
+      return;
+    }
+    if (!saveLocal && cloudProvider === 'NONE') {
+      res.status(400).json({ error: 'حداقل یکی از مقاصد ذخیره‌سازی (محلی یا ابری) باید فعال باشد.' });
+      return;
+    }
+
+    let s3Endpoint = typeof req.body?.s3Endpoint === 'string' ? req.body.s3Endpoint.trim() : current.s3Endpoint;
+    const s3Region = typeof req.body?.s3Region === 'string' ? req.body.s3Region.trim() || 'us-east-1' : current.s3Region;
+    const s3Bucket = typeof req.body?.s3Bucket === 'string' ? req.body.s3Bucket.trim() : current.s3Bucket;
+    const s3AccessKey = typeof req.body?.s3AccessKey === 'string' ? req.body.s3AccessKey.trim() : current.s3AccessKey;
+    const s3SecretKeyInput = typeof req.body?.s3SecretKey === 'string' ? req.body.s3SecretKey.trim() : '';
+    const clearS3Secret = Boolean(req.body?.clearS3Secret);
+    const s3SecretKey = clearS3Secret ? '' : s3SecretKeyInput || current.s3SecretKey;
+    const s3Prefix = normalizeCloudPrefix(
+      typeof req.body?.s3Prefix === 'string' ? req.body.s3Prefix : current.s3Prefix,
+    );
+    const s3ForcePathStyle =
+      req.body?.s3ForcePathStyle !== undefined ? Boolean(req.body.s3ForcePathStyle) : current.s3ForcePathStyle;
+
+    let webdavUrl = typeof req.body?.webdavUrl === 'string' ? req.body.webdavUrl.trim() : current.webdavUrl;
+    const webdavUsername =
+      typeof req.body?.webdavUsername === 'string' ? req.body.webdavUsername.trim() : current.webdavUsername;
+    const webdavPasswordInput = typeof req.body?.webdavPassword === 'string' ? req.body.webdavPassword : '';
+    const clearWebdavPassword = Boolean(req.body?.clearWebdavPassword);
+    const webdavPassword = clearWebdavPassword ? '' : webdavPasswordInput || current.webdavPassword;
+
+    if (cloudProvider === 'S3_COMPATIBLE') {
+      const endpointCheck = validateCloudUrl(s3Endpoint);
+      if (!endpointCheck.ok) {
+        res.status(400).json({ error: `آدرس Endpoint سرویس S3 نامعتبر است: ${endpointCheck.error}` });
+        return;
+      }
+      s3Endpoint = endpointCheck.normalized!;
+      if (!s3Bucket || !s3AccessKey || !s3SecretKey) {
+        res.status(400).json({ error: 'برای سرویس S3، تکمیل نام Bucket، کلید دسترسی (Access Key) و Secret Key الزامی است.' });
+        return;
+      }
+    }
+
+    if (cloudProvider === 'WEBDAV') {
+      const urlCheck = validateCloudUrl(webdavUrl);
+      if (!urlCheck.ok) {
+        res.status(400).json({ error: `آدرس WebDAV نامعتبر است: ${urlCheck.error}` });
+        return;
+      }
+      webdavUrl = urlCheck.normalized!;
+    }
+
+    const updated = store.updateBackupSettings({
+      autoEnabled,
+      scheduleTimes: scheduleTimes.length > 0 ? scheduleTimes : ['02:00'],
+      timezone,
+      retentionCount,
+      includeUploads,
+      saveLocal,
+      cloudProvider,
+      s3Endpoint,
+      s3Region,
+      s3Bucket,
+      s3AccessKey,
+      s3SecretKey,
+      s3Prefix,
+      s3ForcePathStyle,
+      webdavUrl,
+      webdavUsername,
+      webdavPassword,
+      lastScheduledSlot: current.lastScheduledSlot,
+    });
+
+    res.json({ settings: toPublicBackupSettings(updated) });
+  });
+
+  app.post('/api/admin/backup-settings/test-cloud', requireAuth, requireAdmin, async (_req, res) => {
+    const result = await testCloudBackupUpload(store);
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.delete('/api/admin/backups/:id', requireAuth, requireAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const rec = store.getBackupRecordById(id);
+    if (!rec) {
+      res.status(404).json({ error: 'رکورد بکاپ یافت نشد.' });
+      return;
+    }
+    const safePath = resolveSafeBackupPath(BACKUPS_DIR, rec.filename);
+    if (safePath && fs.existsSync(safePath)) {
+      try {
+        fs.unlinkSync(safePath);
+      } catch {
+        // ignore missing/unlink race
+      }
+    }
+    store.deleteBackupRecord(id);
+    res.json({ ok: true });
   });
 
   // Tab 3: SMS Gateway & Logs
@@ -1592,6 +1788,34 @@ async function startServer(): Promise<void> {
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   }
+
+  // Automated Scheduled Backup Loop (checks every 30s with overlap guard)
+  let scheduledBackupRunning = false;
+  setInterval(() => {
+    if (scheduledBackupRunning) return;
+    const settings = store.getBackupSettings();
+    const evalResult = evaluateScheduledBackupSlot(new Date(), settings);
+    if (!evalResult.shouldRun || !evalResult.slotKey) return;
+    scheduledBackupRunning = true;
+    runSystemBackup({
+      store,
+      backupsDir: BACKUPS_DIR,
+      uploadsDir: UPLOADS_DIR,
+      triggerType: 'SCHEDULED',
+      createdById: null,
+      createdByName: 'زمان‌بند خودکار سامانه',
+      slotKey: evalResult.slotKey,
+    })
+      .then((rec) => {
+        console.log(`[BACKUP] Scheduled backup ${rec.filename} finished with status ${rec.status}`);
+      })
+      .catch((err) => {
+        console.error('[BACKUP] Scheduled backup error:', err);
+      })
+      .finally(() => {
+        scheduledBackupRunning = false;
+      });
+  }, 30_000);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[SERVER] Unified Persian Office Automation running on http://0.0.0.0:${PORT} (DB: ${store.engine})`);

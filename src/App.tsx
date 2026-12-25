@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Menu } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import {
+  canTakeBackups,
   canViewInvoiceArchive,
   DEFAULT_SYSTEM_SETTINGS,
   type Conversation,
@@ -13,6 +14,7 @@ import {
 } from './shared/workflow';
 import { apiRequest } from './utils/api';
 import { AdminCmsPanel } from './components/AdminCmsPanel';
+import { BackupManagementView } from './components/BackupManagementView';
 import { InvoiceArchiveView } from './components/InvoiceArchiveView';
 import { LoginScreen } from './components/LoginScreen';
 import { MessengerView } from './components/MessengerView';
@@ -289,6 +291,10 @@ export default function App() {
               onOrderUpdated={handleOrderUpdated}
               onOpenPublicVerify={(pubToken) => navigateSpa(`/verify-invoice/${pubToken}`)}
             />
+          )}
+
+          {activeTab === 'backups' && canTakeBackups(user) && (
+            <BackupManagementView token={token} user={user} isAdmin={false} standalone />
           )}
 
           {activeTab === 'admin' && user.role === 'ADMIN' && (

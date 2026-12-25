@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   ClipboardList,
+  DatabaseBackup,
   FileSearch,
   LogOut,
   MessageSquare,
@@ -9,6 +10,7 @@ import {
   Building2,
 } from 'lucide-react';
 import {
+  canTakeBackups,
   canViewInvoiceArchive,
   ROLE_LABELS_FA,
   toPersianDigits,
@@ -16,7 +18,7 @@ import {
   type UserPublic,
 } from '../shared/workflow';
 
-export type ActiveTab = 'workflow' | 'messenger' | 'invoices' | 'admin';
+export type ActiveTab = 'workflow' | 'messenger' | 'invoices' | 'backups' | 'admin';
 
 interface SidebarProps {
   user: UserPublic;
@@ -67,6 +69,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'نظارت بر فاکتورها',
       icon: <FileSearch className="w-4 h-4 shrink-0" />,
       visible: user.role !== 'ADMIN' && canViewInvoiceArchive(user),
+    },
+    {
+      id: 'backups',
+      label: 'پشتیبان‌گیری',
+      icon: <DatabaseBackup className="w-4 h-4 shrink-0" />,
+      visible: user.role !== 'ADMIN' && canTakeBackups(user),
     },
     {
       id: 'admin',

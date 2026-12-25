@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { NextFunction, Request, Response } from 'express';
-import { canViewInvoiceArchive, type UserPublic } from '../shared/workflow.ts';
+import { canTakeBackups, canViewInvoiceArchive, type UserPublic } from '../shared/workflow.ts';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -96,6 +96,16 @@ export function requireInvoiceReportAccess(req: AuthenticatedRequest, res: Respo
   if (!req.authUser || !canViewInvoiceArchive(req.authUser)) {
     res.status(403).json({
       error: 'دسترسی به بایگانی و گزارش فاکتورها فقط برای مدیر سیستم، ناظر فاکتورها یا کاربران دارای مجوز مجاز است.',
+    });
+    return;
+  }
+  next();
+}
+
+export function requireBackupAccess(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || !canTakeBackups(req.authUser)) {
+    res.status(403).json({
+      error: 'دسترسی به پشتیبان‌گیری برای حساب کاربری شما فعال نشده است.',
     });
     return;
   }

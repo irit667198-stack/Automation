@@ -29,10 +29,11 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { BackupManagementView } from './BackupManagementView';
 import { DomainSslTab } from './DomainSslTab';
 import { InvoiceArchiveView } from './InvoiceArchiveView';
 
-type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'domain' | 'system';
+type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'backups' | 'domain' | 'system';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
@@ -44,6 +45,7 @@ const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'warehouseFulfillment', label: 'اقدام و تکمیل انبار' },
   { key: 'createOfficialChannels', label: 'ایجاد کانال‌های رسمی' },
   { key: 'viewInvoiceArchive', label: 'مشاهده و نظارت بر بایگانی فاکتورها' },
+  { key: 'manageBackups', label: 'بکاپ‌گیری و دانلود نسخه پشتیبان' },
 ];
 
 const SMS_VARIABLES = ['{customer}', '{invoice_no}', '{link}', '{amount}', '{order_id}'];
@@ -438,7 +440,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       </div>
 
-      {/* 7 CMS Tabs */}
+      {/* 8 CMS Tabs */}
       <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
         {(
           [
@@ -447,6 +449,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
             { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
             { id: 'messenger', label: 'مدیریت پیام‌رسان' },
+            { id: 'backups', label: 'بکاپ‌گیری و بازیابی' },
             { id: 'domain', label: 'دامنه و گواهی SSL' },
             { id: 'system', label: 'مشخصات سامانه' },
           ] as { id: AdminTab; label: string }[]
@@ -533,7 +536,8 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                       </div>
                     </td>
                     {PERMISSION_LABELS.map((p) => {
-                      const lockedForAdmin = u.role === 'ADMIN' && p.key === 'viewInvoiceArchive';
+                      const lockedForAdmin =
+                        u.role === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups');
                       return (
                         <td key={p.key} className="py-3 px-2 text-center">
                           <input
@@ -541,7 +545,11 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                             aria-label={`${p.label} برای ${u.fullName}`}
                             checked={lockedForAdmin ? true : u.permissions[p.key]}
                             disabled={lockedForAdmin}
-                            title={lockedForAdmin ? 'مدیر سیستم همیشه به بایگانی فاکتورها دسترسی دارد' : undefined}
+                            title={
+                              lockedForAdmin
+                                ? 'مدیر سیستم همیشه به این بخش دسترسی کامل دارد'
+                                : undefined
+                            }
                             onChange={() => void handleTogglePermissionInline(u, p.key)}
                             className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                           />
@@ -1141,6 +1149,11 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       )}
 
+      {/* TAB: Backup Management */}
+      {activeTab === 'backups' && (
+        <BackupManagementView token={token} user={currentUser} isAdmin />
+      )}
+
       {/* TAB: Domain & Automated SSL */}
       {activeTab === 'domain' && <DomainSslTab token={token} />}
 
@@ -1385,22 +1398,27 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
               <div className="pt-2 border-t border-slate-200">
                 <div className="text-xs font-bold text-slate-900 mb-2.5">دسترسی‌های جزئی (Granular Permissions)</div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {PERMISSION_LABELS.map((p) => (
-                    <label
-                      key={p.key}
-                      className="flex items-center gap-2 p-2 border border-slate-200 rounded-lg text-xs text-slate-800 cursor-pointer hover:bg-slate-50"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={formPerms[p.key]}
-                        onChange={(e) =>
-                          setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))
-                        }
-                        className="w-4 h-4 rounded border-slate-300 text-blue-700"
-                      />
-                      <span>{p.label}</span>
-                    </label>
-                  ))}
+                  {PERMISSION_LABELS.map((p) => {
+                    const lockedForAdmin =
+                      formRole === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups');
+                    return (
+                      <label
+                        key={p.key}
+                        className="flex items-center gap-2 p-2 border border-slate-200 rounded-lg text-xs text-slate-800 cursor-pointer hover:bg-slate-50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={lockedForAdmin ? true : formPerms[p.key]}
+                          disabled={lockedForAdmin}
+                          onChange={(e) =>
+                            setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))
+                          }
+                          className="w-4 h-4 rounded border-slate-300 text-blue-700 disabled:opacity-60"
+                        />
+                        <span>{p.label}</span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
 

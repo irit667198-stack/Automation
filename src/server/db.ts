@@ -25,6 +25,11 @@ import {
   DEFAULT_DOMAIN_SSL_SETTINGS,
   type DomainSslSettings,
 } from '../shared/domainSsl.ts';
+import {
+  DEFAULT_BACKUP_SETTINGS,
+  type BackupRecord,
+  type BackupSettings,
+} from '../shared/backup.ts';
 import { hashPassword } from './auth.ts';
 import { generateSampleProformaPdf } from './pdf.ts';
 
@@ -43,11 +48,14 @@ interface JsonDbState {
     conversationId: number;
     messageId: number;
     invoiceSeq: number;
+    backupId?: number;
   };
   users: UserRecord[];
   workflowStages: WorkflowStageConfig[];
   systemSettings?: SystemSettings;
   domainSslSettings?: DomainSslSettings;
+  backupSettings?: BackupSettings;
+  backupHistory?: BackupRecord[];
   smsSettings: SmsSettings;
   smsLogs: SmsLog[];
   orders: Order[];
@@ -120,6 +128,15 @@ export interface DatabaseStore {
   getDomainSslSettings(): DomainSslSettings;
   updateDomainSslSettings(settings: DomainSslSettings): DomainSslSettings;
 
+  getBackupSettings(): BackupSettings;
+  updateBackupSettings(settings: BackupSettings): BackupSettings;
+  createBackupRecord(entry: Omit<BackupRecord, 'id' | 'createdAt'>): BackupRecord;
+  listBackupRecords(): BackupRecord[];
+  getBackupRecordById(id: number): BackupRecord | null;
+  markBackupLocalDeleted(id: number): void;
+  deleteBackupRecord(id: number): boolean;
+  exportFullSnapshot(): Record<string, unknown>;
+
   getSmsSettings(): SmsSettings;
   updateSmsSettings(settings: SmsSettings): SmsSettings;
   createSmsLog(entry: Omit<SmsLog, 'id' | 'createdAt'>): SmsLog;
@@ -191,6 +208,12 @@ function normalizeUserPermissions(role: UserRole, raw: Partial<UserPermissions> 
         : typeof raw?.viewInvoiceArchive === 'boolean'
           ? raw.viewInvoiceArchive
           : defaults.viewInvoiceArchive,
+    manageBackups:
+      role === 'ADMIN'
+        ? true
+        : typeof raw?.manageBackups === 'boolean'
+          ? raw.manageBackups
+          : defaults.manageBackups,
   };
 }
 
@@ -439,6 +462,47 @@ function createSqliteStore(db: any): DatabaseStore {
       last_ssl_updated_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS backup_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      auto_enabled INTEGER NOT NULL DEFAULT 0,
+      schedule_times_json TEXT NOT NULL DEFAULT '["02:00"]',
+      timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
+      retention_count INTEGER NOT NULL DEFAULT 14,
+      include_uploads INTEGER NOT NULL DEFAULT 1,
+      save_local INTEGER NOT NULL DEFAULT 1,
+      cloud_provider TEXT NOT NULL DEFAULT 'NONE',
+      s3_endpoint TEXT NOT NULL DEFAULT '',
+      s3_region TEXT NOT NULL DEFAULT 'us-east-1',
+      s3_bucket TEXT NOT NULL DEFAULT '',
+      s3_access_key TEXT NOT NULL DEFAULT '',
+      s3_secret_key TEXT NOT NULL DEFAULT '',
+      s3_prefix TEXT NOT NULL DEFAULT 'office-automation-backups',
+      s3_force_path_style INTEGER NOT NULL DEFAULT 1,
+      webdav_url TEXT NOT NULL DEFAULT '',
+      webdav_username TEXT NOT NULL DEFAULT '',
+      webdav_password TEXT NOT NULL DEFAULT '',
+      last_scheduled_slot TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS backup_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL,
+      trigger_type TEXT NOT NULL,
+      created_by_id INTEGER,
+      created_by_name TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      includes_uploads INTEGER NOT NULL DEFAULT 1,
+      local_saved INTEGER NOT NULL DEFAULT 0,
+      local_deleted INTEGER NOT NULL DEFAULT 0,
+      cloud_provider TEXT NOT NULL DEFAULT 'NONE',
+      cloud_status TEXT NOT NULL DEFAULT 'SKIPPED',
+      cloud_path TEXT NOT NULL DEFAULT '',
+      cloud_message TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,
+      error_message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS sms_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -574,6 +638,36 @@ function createSqliteStore(db: any): DatabaseStore {
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslStatus,
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslMessage,
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslUpdatedAt,
+    );
+  }
+
+  const backupSettingsRow = db.prepare('SELECT id FROM backup_settings WHERE id = 1').get();
+  if (!backupSettingsRow) {
+    db.prepare(
+      `INSERT INTO backup_settings (
+        id, auto_enabled, schedule_times_json, timezone, retention_count, include_uploads, save_local,
+        cloud_provider, s3_endpoint, s3_region, s3_bucket, s3_access_key, s3_secret_key, s3_prefix,
+        s3_force_path_style, webdav_url, webdav_username, webdav_password, last_scheduled_slot
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      DEFAULT_BACKUP_SETTINGS.autoEnabled ? 1 : 0,
+      JSON.stringify(DEFAULT_BACKUP_SETTINGS.scheduleTimes),
+      DEFAULT_BACKUP_SETTINGS.timezone,
+      DEFAULT_BACKUP_SETTINGS.retentionCount,
+      DEFAULT_BACKUP_SETTINGS.includeUploads ? 1 : 0,
+      DEFAULT_BACKUP_SETTINGS.saveLocal ? 1 : 0,
+      DEFAULT_BACKUP_SETTINGS.cloudProvider,
+      DEFAULT_BACKUP_SETTINGS.s3Endpoint,
+      DEFAULT_BACKUP_SETTINGS.s3Region,
+      DEFAULT_BACKUP_SETTINGS.s3Bucket,
+      DEFAULT_BACKUP_SETTINGS.s3AccessKey,
+      DEFAULT_BACKUP_SETTINGS.s3SecretKey,
+      DEFAULT_BACKUP_SETTINGS.s3Prefix,
+      DEFAULT_BACKUP_SETTINGS.s3ForcePathStyle ? 1 : 0,
+      DEFAULT_BACKUP_SETTINGS.webdavUrl,
+      DEFAULT_BACKUP_SETTINGS.webdavUsername,
+      DEFAULT_BACKUP_SETTINGS.webdavPassword,
+      DEFAULT_BACKUP_SETTINGS.lastScheduledSlot,
     );
   }
 
@@ -904,6 +998,167 @@ function createSqliteStore(db: any): DatabaseStore {
         settings.lastSslUpdatedAt,
       );
       return this.getDomainSslSettings();
+    },
+
+    getBackupSettings() {
+      const r = db.prepare('SELECT * FROM backup_settings WHERE id = 1').get();
+      if (!r) return { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] };
+      let scheduleTimes = [...DEFAULT_BACKUP_SETTINGS.scheduleTimes];
+      try {
+        const parsed = JSON.parse(r.schedule_times_json);
+        if (Array.isArray(parsed)) scheduleTimes = parsed;
+      } catch {
+        // fallback to default
+      }
+      return {
+        autoEnabled: Boolean(r.auto_enabled),
+        scheduleTimes,
+        timezone: r.timezone === 'UTC' ? 'UTC' : 'Asia/Tehran',
+        retentionCount: Number(r.retention_count) || 14,
+        includeUploads: Boolean(r.include_uploads),
+        saveLocal: Boolean(r.save_local),
+        cloudProvider: r.cloud_provider || 'NONE',
+        s3Endpoint: r.s3_endpoint || '',
+        s3Region: r.s3_region || 'us-east-1',
+        s3Bucket: r.s3_bucket || '',
+        s3AccessKey: r.s3_access_key || '',
+        s3SecretKey: r.s3_secret_key || '',
+        s3Prefix: r.s3_prefix || '',
+        s3ForcePathStyle: Boolean(r.s3_force_path_style),
+        webdavUrl: r.webdav_url || '',
+        webdavUsername: r.webdav_username || '',
+        webdavPassword: r.webdav_password || '',
+        lastScheduledSlot: r.last_scheduled_slot || null,
+      };
+    },
+    updateBackupSettings(settings) {
+      db.prepare(
+        `UPDATE backup_settings SET
+          auto_enabled = ?, schedule_times_json = ?, timezone = ?, retention_count = ?,
+          include_uploads = ?, save_local = ?, cloud_provider = ?, s3_endpoint = ?, s3_region = ?,
+          s3_bucket = ?, s3_access_key = ?, s3_secret_key = ?, s3_prefix = ?, s3_force_path_style = ?,
+          webdav_url = ?, webdav_username = ?, webdav_password = ?, last_scheduled_slot = ?
+         WHERE id = 1`,
+      ).run(
+        settings.autoEnabled ? 1 : 0,
+        JSON.stringify(settings.scheduleTimes),
+        settings.timezone,
+        settings.retentionCount,
+        settings.includeUploads ? 1 : 0,
+        settings.saveLocal ? 1 : 0,
+        settings.cloudProvider,
+        settings.s3Endpoint,
+        settings.s3Region,
+        settings.s3Bucket,
+        settings.s3AccessKey,
+        settings.s3SecretKey,
+        settings.s3Prefix,
+        settings.s3ForcePathStyle ? 1 : 0,
+        settings.webdavUrl,
+        settings.webdavUsername,
+        settings.webdavPassword,
+        settings.lastScheduledSlot,
+      );
+      return this.getBackupSettings();
+    },
+    createBackupRecord(entry) {
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO backup_history (
+            filename, trigger_type, created_by_id, created_by_name, size_bytes, includes_uploads,
+            local_saved, local_deleted, cloud_provider, cloud_status, cloud_path, cloud_message,
+            status, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          entry.filename,
+          entry.triggerType,
+          entry.createdById,
+          entry.createdByName,
+          entry.sizeBytes,
+          entry.includesUploads ? 1 : 0,
+          entry.localSaved ? 1 : 0,
+          entry.localDeleted ? 1 : 0,
+          entry.cloudProvider,
+          entry.cloudStatus,
+          entry.cloudPath,
+          entry.cloudMessage,
+          entry.status,
+          entry.errorMessage,
+          createdAt,
+        );
+      return this.getBackupRecordById(Number(info.lastInsertRowid))!;
+    },
+    listBackupRecords() {
+      const rows = db.prepare('SELECT * FROM backup_history ORDER BY id DESC LIMIT 200').all();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => ({
+        id: r.id,
+        filename: r.filename,
+        triggerType: r.trigger_type,
+        createdById: r.created_by_id,
+        createdByName: r.created_by_name,
+        sizeBytes: Number(r.size_bytes) || 0,
+        includesUploads: Boolean(r.includes_uploads),
+        localSaved: Boolean(r.local_saved),
+        localDeleted: Boolean(r.local_deleted),
+        cloudProvider: r.cloud_provider,
+        cloudStatus: r.cloud_status,
+        cloudPath: r.cloud_path || '',
+        cloudMessage: r.cloud_message || '',
+        status: r.status,
+        errorMessage: r.error_message || '',
+        createdAt: r.created_at,
+      }));
+    },
+    getBackupRecordById(id) {
+      const r = db.prepare('SELECT * FROM backup_history WHERE id = ?').get(id);
+      if (!r) return null;
+      return {
+        id: r.id,
+        filename: r.filename,
+        triggerType: r.trigger_type,
+        createdById: r.created_by_id,
+        createdByName: r.created_by_name,
+        sizeBytes: Number(r.size_bytes) || 0,
+        includesUploads: Boolean(r.includes_uploads),
+        localSaved: Boolean(r.local_saved),
+        localDeleted: Boolean(r.local_deleted),
+        cloudProvider: r.cloud_provider,
+        cloudStatus: r.cloud_status,
+        cloudPath: r.cloud_path || '',
+        cloudMessage: r.cloud_message || '',
+        status: r.status,
+        errorMessage: r.error_message || '',
+        createdAt: r.created_at,
+      };
+    },
+    markBackupLocalDeleted(id) {
+      db.prepare('UPDATE backup_history SET local_deleted = 1 WHERE id = ?').run(id);
+    },
+    deleteBackupRecord(id) {
+      const res = db.prepare('DELETE FROM backup_history WHERE id = ?').run(id);
+      return res.changes > 0;
+    },
+    exportFullSnapshot() {
+      const safeDump = (table: string) => db.prepare(`SELECT * FROM ${table}`).all();
+      return {
+        users: safeDump('users'),
+        workflow_stages: safeDump('workflow_stages'),
+        system_settings: safeDump('system_settings'),
+        domain_ssl_settings: safeDump('domain_ssl_settings'),
+        sms_settings: safeDump('sms_settings'),
+        sms_logs: safeDump('sms_logs'),
+        sequences: safeDump('sequences'),
+        orders: safeDump('orders'),
+        order_audit_logs: safeDump('order_audit_logs'),
+        conversations: safeDump('conversations'),
+        conversation_members: safeDump('conversation_members'),
+        messages: safeDump('messages'),
+        backup_settings: safeDump('backup_settings'),
+        backup_history: safeDump('backup_history'),
+      };
     },
 
     getSmsSettings() {
@@ -1311,6 +1566,15 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       if (!parsed.domainSslSettings) {
         parsed.domainSslSettings = { ...DEFAULT_DOMAIN_SSL_SETTINGS };
       }
+      if (!parsed.backupSettings) {
+        parsed.backupSettings = { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] };
+      }
+      if (!Array.isArray(parsed.backupHistory)) {
+        parsed.backupHistory = [];
+      }
+      if (typeof parsed.counters.backupId !== 'number') {
+        parsed.counters.backupId = parsed.backupHistory.reduce((max, r) => Math.max(max, r.id), 0);
+      }
       return parsed;
     }
     return {
@@ -1322,11 +1586,14 @@ function createJsonStore(jsonPath: string): DatabaseStore {
         conversationId: 0,
         messageId: 0,
         invoiceSeq: 1000,
+        backupId: 0,
       },
       users: [],
       workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
       systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
       domainSslSettings: { ...DEFAULT_DOMAIN_SSL_SETTINGS },
+      backupSettings: { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] },
+      backupHistory: [],
       smsSettings: {
         isActive: true,
         provider: 'TEST',
@@ -1516,6 +1783,54 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       state.domainSslSettings = { ...settings };
       persist();
       return { ...state.domainSslSettings };
+    },
+
+    getBackupSettings() {
+      const cfg = state.backupSettings || DEFAULT_BACKUP_SETTINGS;
+      return { ...cfg, scheduleTimes: [...cfg.scheduleTimes] };
+    },
+    updateBackupSettings(settings) {
+      state.backupSettings = { ...settings, scheduleTimes: [...settings.scheduleTimes] };
+      persist();
+      return this.getBackupSettings();
+    },
+    createBackupRecord(entry) {
+      state.counters.backupId = (state.counters.backupId || 0) + 1;
+      const rec: BackupRecord = {
+        id: state.counters.backupId,
+        ...entry,
+        createdAt: nowIso(),
+      };
+      if (!state.backupHistory) state.backupHistory = [];
+      state.backupHistory.unshift(rec);
+      persist();
+      return rec;
+    },
+    listBackupRecords() {
+      return [...(state.backupHistory || [])].slice(0, 200);
+    },
+    getBackupRecordById(id) {
+      return (state.backupHistory || []).find((r) => r.id === id) ?? null;
+    },
+    markBackupLocalDeleted(id) {
+      const rec = (state.backupHistory || []).find((r) => r.id === id);
+      if (rec) {
+        rec.localDeleted = true;
+        persist();
+      }
+    },
+    deleteBackupRecord(id) {
+      const list = state.backupHistory || [];
+      const before = list.length;
+      state.backupHistory = list.filter((r) => r.id !== id);
+      if (state.backupHistory.length !== before) {
+        persist();
+        return true;
+      }
+      return false;
+    },
+    exportFullSnapshot() {
+      return JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
     },
 
     getSmsSettings() {
