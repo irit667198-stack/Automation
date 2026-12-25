@@ -29,9 +29,10 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { DomainSslTab } from './DomainSslTab';
 import { InvoiceArchiveView } from './InvoiceArchiveView';
 
-type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'system';
+type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'domain' | 'system';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
@@ -437,7 +438,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       </div>
 
-      {/* 6 CMS Tabs */}
+      {/* 7 CMS Tabs */}
       <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
         {(
           [
@@ -446,6 +447,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
             { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
             { id: 'messenger', label: 'مدیریت پیام‌رسان' },
+            { id: 'domain', label: 'دامنه و گواهی SSL' },
             { id: 'system', label: 'مشخصات سامانه' },
           ] as { id: AdminTab; label: string }[]
         ).map((t) => (
@@ -1138,6 +1140,9 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* TAB: Domain & Automated SSL */}
+      {activeTab === 'domain' && <DomainSslTab token={token} />}
 
       {/* TAB 5: System & Company Settings */}
       {activeTab === 'system' && (

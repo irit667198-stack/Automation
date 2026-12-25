@@ -24,6 +24,12 @@ import {
   computeInvoiceReportSummary,
 } from './src/shared/invoiceArchive.ts';
 import {
+  buildPublicBaseUrl,
+  isValidDomainName,
+  isValidEmail,
+  normalizeDomainInput,
+} from './src/shared/domainSsl.ts';
+import {
   createAuthMiddleware,
   requireAdmin,
   requireInvoiceReportAccess,
@@ -33,6 +39,10 @@ import {
   type AuthenticatedRequest,
 } from './src/server/auth.ts';
 import { initializeDatabase } from './src/server/db.ts';
+import {
+  checkDomainDnsAndTls,
+  provisionDomainSslOnServer,
+} from './src/server/domainSslService.ts';
 import { stampFinalInvoicePdf } from './src/server/pdf.ts';
 import { sendSingleSms, triggerWorkflowSmsAsync } from './src/server/sms.ts';
 
@@ -88,6 +98,15 @@ const upload = multer({
 async function startServer(): Promise<void> {
   const store = await initializeDatabase(DATA_DIR, UPLOADS_DIR);
   const app = express();
+
+  function getActiveBaseUrl(req: express.Request): string {
+    const domainCfg = store.getDomainSslSettings();
+    const configuredFromAdmin = buildPublicBaseUrl(domainCfg.domain, domainCfg.useHttps);
+    if (configuredFromAdmin) {
+      return configuredFromAdmin;
+    }
+    return resolveBaseUrl(req);
+  }
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -385,7 +404,7 @@ async function startServer(): Promise<void> {
         invoice_no: order.invoiceNumber || order.orderCode,
         customer: order.customerName,
         amount: formatToman(order.totalAmount),
-        link: `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`,
+        link: `${getActiveBaseUrl(req)}/verify-invoice/${order.publicToken}`,
       },
     });
 
@@ -760,7 +779,7 @@ async function startServer(): Promise<void> {
         },
       );
 
-      const publicLink = `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
+      const publicLink = `${getActiveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
       triggerWorkflowSmsAsync({
         store,
         orderId: order.id,
@@ -793,7 +812,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const publicLink = `${resolveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
+    const publicLink = `${getActiveBaseUrl(req)}/verify-invoice/${order.publicToken}`;
     triggerWorkflowSmsAsync({
       store,
       orderId: order.id,
@@ -1131,6 +1150,112 @@ async function startServer(): Promise<void> {
     });
     io.emit('system:settings_updated', { settings: updated });
     res.json({ settings: updated });
+  });
+
+  // Domain & Automated SSL Management (Admin Only)
+  app.get('/api/admin/domain-ssl', requireAuth, requireAdmin, (req, res) => {
+    const settings = store.getDomainSslSettings();
+    res.json({
+      settings,
+      activeBaseUrl: getActiveBaseUrl(req),
+      envBaseUrl: process.env.APP_BASE_URL?.trim() || '',
+    });
+  });
+
+  app.put('/api/admin/domain-ssl', requireAuth, requireAdmin, (req, res) => {
+    const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain : '';
+    const domain = rawDomain.trim() ? normalizeDomainInput(rawDomain) : '';
+    const useHttps = req.body?.useHttps !== undefined ? Boolean(req.body.useHttps) : true;
+    const sslEmail = typeof req.body?.sslEmail === 'string' ? req.body.sslEmail.trim() : '';
+
+    if (domain && !isValidDomainName(domain)) {
+      res.status(400).json({ error: 'نام دامنه معتبر نیست (مثال صحیح: auto.example.ir بدون http یا /).' });
+      return;
+    }
+    if (sslEmail && !isValidEmail(sslEmail)) {
+      res.status(400).json({ error: 'ایمیل واردشده برای گواهی SSL معتبر نیست.' });
+      return;
+    }
+
+    const existing = store.getDomainSslSettings();
+    const domainChanged = domain !== existing.domain;
+    const updated = store.updateDomainSslSettings({
+      domain,
+      useHttps,
+      sslEmail,
+      lastSslStatus: domainChanged ? 'UNCONFIGURED' : existing.lastSslStatus,
+      lastSslMessage: domainChanged ? '' : existing.lastSslMessage,
+      lastSslUpdatedAt: domainChanged ? null : existing.lastSslUpdatedAt,
+    });
+
+    res.json({
+      settings: updated,
+      activeBaseUrl: getActiveBaseUrl(req),
+    });
+  });
+
+  app.post('/api/admin/domain-ssl/check', requireAuth, requireAdmin, async (req, res) => {
+    const current = store.getDomainSslSettings();
+    const rawDomain = typeof req.body?.domain === 'string' && req.body.domain.trim()
+      ? req.body.domain
+      : current.domain;
+    const domain = normalizeDomainInput(rawDomain);
+    if (!isValidDomainName(domain)) {
+      res.status(400).json({ error: 'ابتدا یک نام دامنه معتبر وارد کنید (مثال: auto.example.ir).' });
+      return;
+    }
+    const result = await checkDomainDnsAndTls(domain);
+    res.json({ result });
+  });
+
+  app.post('/api/admin/domain-ssl/provision', requireAuth, requireAdmin, async (req, res) => {
+    const current = store.getDomainSslSettings();
+    const rawDomain = typeof req.body?.domain === 'string' && req.body.domain.trim()
+      ? req.body.domain
+      : current.domain;
+    const domain = normalizeDomainInput(rawDomain);
+    const sslEmail =
+      typeof req.body?.sslEmail === 'string' && req.body.sslEmail.trim()
+        ? req.body.sslEmail.trim()
+        : current.sslEmail;
+
+    if (!isValidDomainName(domain)) {
+      res.status(400).json({ error: 'نام دامنه معتبر نیست (مثال صحیح: auto.example.ir).' });
+      return;
+    }
+    if (!isValidEmail(sslEmail)) {
+      res.status(400).json({ error: 'برای صدور گواهی SSL وارد کردن ایمیل معتبر الزامی است.' });
+      return;
+    }
+
+    // Save domain & email preference before attempting server-side provisioning
+    store.updateDomainSslSettings({
+      ...current,
+      domain,
+      sslEmail,
+      useHttps: true,
+    });
+
+    const outcome = await provisionDomainSslOnServer(domain, sslEmail);
+    const saved = store.updateDomainSslSettings({
+      domain,
+      sslEmail,
+      useHttps: true,
+      lastSslStatus: outcome.status,
+      lastSslMessage: outcome.message,
+      lastSslUpdatedAt: new Date().toISOString(),
+    });
+
+    res.status(outcome.status === 'FAILED' ? 502 : 200).json({
+      ok: outcome.ok,
+      status: outcome.status,
+      message: outcome.message,
+      output: outcome.output,
+      manualCommand: outcome.manualCommand,
+      oneTimeSetupCommand: outcome.oneTimeSetupCommand,
+      settings: saved,
+      activeBaseUrl: getActiveBaseUrl(req),
+    });
   });
 
   // Tab 3: SMS Gateway & Logs

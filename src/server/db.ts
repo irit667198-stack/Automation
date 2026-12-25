@@ -21,6 +21,10 @@ import {
   type UserRole,
   type WorkflowStageConfig,
 } from '../shared/workflow.ts';
+import {
+  DEFAULT_DOMAIN_SSL_SETTINGS,
+  type DomainSslSettings,
+} from '../shared/domainSsl.ts';
 import { hashPassword } from './auth.ts';
 import { generateSampleProformaPdf } from './pdf.ts';
 
@@ -43,6 +47,7 @@ interface JsonDbState {
   users: UserRecord[];
   workflowStages: WorkflowStageConfig[];
   systemSettings?: SystemSettings;
+  domainSslSettings?: DomainSslSettings;
   smsSettings: SmsSettings;
   smsLogs: SmsLog[];
   orders: Order[];
@@ -111,6 +116,9 @@ export interface DatabaseStore {
 
   getSystemSettings(): SystemSettings;
   updateSystemSettings(settings: SystemSettings): SystemSettings;
+
+  getDomainSslSettings(): DomainSslSettings;
+  updateDomainSslSettings(settings: DomainSslSettings): DomainSslSettings;
 
   getSmsSettings(): SmsSettings;
   updateSmsSettings(settings: SmsSettings): SmsSettings;
@@ -421,6 +429,16 @@ function createSqliteStore(db: any): DatabaseStore {
       allow_self_registration INTEGER NOT NULL DEFAULT 1
     );
 
+    CREATE TABLE IF NOT EXISTS domain_ssl_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      domain TEXT NOT NULL DEFAULT '',
+      use_https INTEGER NOT NULL DEFAULT 1,
+      ssl_email TEXT NOT NULL DEFAULT '',
+      last_ssl_status TEXT NOT NULL DEFAULT 'UNCONFIGURED',
+      last_ssl_message TEXT NOT NULL DEFAULT '',
+      last_ssl_updated_at TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS sms_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -541,6 +559,21 @@ function createSqliteStore(db: any): DatabaseStore {
       DEFAULT_SYSTEM_SETTINGS.companyPhone,
       DEFAULT_SYSTEM_SETTINGS.companyAddress,
       DEFAULT_SYSTEM_SETTINGS.allowSelfRegistration ? 1 : 0,
+    );
+  }
+
+  const domainSslRow = db.prepare('SELECT id FROM domain_ssl_settings WHERE id = 1').get();
+  if (!domainSslRow) {
+    db.prepare(
+      `INSERT INTO domain_ssl_settings (id, domain, use_https, ssl_email, last_ssl_status, last_ssl_message, last_ssl_updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      DEFAULT_DOMAIN_SSL_SETTINGS.domain,
+      DEFAULT_DOMAIN_SSL_SETTINGS.useHttps ? 1 : 0,
+      DEFAULT_DOMAIN_SSL_SETTINGS.sslEmail,
+      DEFAULT_DOMAIN_SSL_SETTINGS.lastSslStatus,
+      DEFAULT_DOMAIN_SSL_SETTINGS.lastSslMessage,
+      DEFAULT_DOMAIN_SSL_SETTINGS.lastSslUpdatedAt,
     );
   }
 
@@ -842,6 +875,35 @@ function createSqliteStore(db: any): DatabaseStore {
         settings.allowSelfRegistration ? 1 : 0,
       );
       return this.getSystemSettings();
+    },
+
+    getDomainSslSettings() {
+      const r = db.prepare('SELECT * FROM domain_ssl_settings WHERE id = 1').get();
+      if (!r) return { ...DEFAULT_DOMAIN_SSL_SETTINGS };
+      return {
+        domain: r.domain || '',
+        useHttps: Boolean(r.use_https),
+        sslEmail: r.ssl_email || '',
+        lastSslStatus: r.last_ssl_status || 'UNCONFIGURED',
+        lastSslMessage: r.last_ssl_message || '',
+        lastSslUpdatedAt: r.last_ssl_updated_at || null,
+      };
+    },
+    updateDomainSslSettings(settings) {
+      db.prepare(
+        `UPDATE domain_ssl_settings SET
+          domain = ?, use_https = ?, ssl_email = ?,
+          last_ssl_status = ?, last_ssl_message = ?, last_ssl_updated_at = ?
+         WHERE id = 1`,
+      ).run(
+        settings.domain,
+        settings.useHttps ? 1 : 0,
+        settings.sslEmail,
+        settings.lastSslStatus,
+        settings.lastSslMessage,
+        settings.lastSslUpdatedAt,
+      );
+      return this.getDomainSslSettings();
     },
 
     getSmsSettings() {
@@ -1246,6 +1308,9 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       if (!parsed.systemSettings) {
         parsed.systemSettings = { ...DEFAULT_SYSTEM_SETTINGS };
       }
+      if (!parsed.domainSslSettings) {
+        parsed.domainSslSettings = { ...DEFAULT_DOMAIN_SSL_SETTINGS };
+      }
       return parsed;
     }
     return {
@@ -1261,6 +1326,7 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       users: [],
       workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
       systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
+      domainSslSettings: { ...DEFAULT_DOMAIN_SSL_SETTINGS },
       smsSettings: {
         isActive: true,
         provider: 'TEST',
@@ -1441,6 +1507,15 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       state.systemSettings = { ...settings };
       persist();
       return { ...state.systemSettings };
+    },
+
+    getDomainSslSettings() {
+      return { ...(state.domainSslSettings || DEFAULT_DOMAIN_SSL_SETTINGS) };
+    },
+    updateDomainSslSettings(settings) {
+      state.domainSslSettings = { ...settings };
+      persist();
+      return { ...state.domainSslSettings };
     },
 
     getSmsSettings() {
