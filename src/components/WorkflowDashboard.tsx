@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, Plus, Search, Upload, X, AlertCircle } from 'lucide-react';
 import {
   canPerformStep,
@@ -25,6 +25,8 @@ interface WorkflowDashboardProps {
   onRefresh: () => void;
   onOrderUpdated: (order: Order) => void;
   onOpenPublicVerify: (publicToken: string) => void;
+  focusOrderId?: number | null;
+  onFocusOrderHandled?: () => void;
 }
 
 type FilterMode = 'ALL' | 'MY_ACTION' | 'CUSTOMER' | 'WAREHOUSE' | 'COMPLETED';
@@ -56,11 +58,21 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
   loading,
   onOrderUpdated,
   onOpenPublicVerify,
+  focusOrderId,
+  onFocusOrderHandled,
 }) => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('ALL');
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
   const [pdfModal, setPdfModal] = useState<{ url: string; title: string } | null>(null);
+
+  useEffect(() => {
+    if (!focusOrderId) return;
+    if (orders.some((o) => o.id === focusOrderId)) {
+      setSelectedOrderId(focusOrderId);
+      onFocusOrderHandled?.();
+    }
+  }, [focusOrderId, orders, onFocusOrderHandled]);
 
   // Create New Order Modal
   const [createOpen, setCreateOpen] = useState(false);

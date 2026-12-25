@@ -30,6 +30,10 @@ import {
   type BackupRecord,
   type BackupSettings,
 } from '../shared/backup.ts';
+import type {
+  AppNotification,
+  PushSubscriptionPayload,
+} from '../shared/notifications.ts';
 import { hashPassword } from './auth.ts';
 import { generateSampleProformaPdf } from './pdf.ts';
 
@@ -49,6 +53,8 @@ interface JsonDbState {
     messageId: number;
     invoiceSeq: number;
     backupId?: number;
+    notificationId?: number;
+    pushSubId?: number;
   };
   users: UserRecord[];
   workflowStages: WorkflowStageConfig[];
@@ -56,6 +62,17 @@ interface JsonDbState {
   domainSslSettings?: DomainSslSettings;
   backupSettings?: BackupSettings;
   backupHistory?: BackupRecord[];
+  notifications?: AppNotification[];
+  pushSubscriptions?: {
+    id: number;
+    userId: number;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent: string;
+    createdAt: string;
+  }[];
+  vapidKeys?: { publicKey: string; privateKey: string } | null;
   smsSettings: SmsSettings;
   smsLogs: SmsLog[];
   orders: Order[];
@@ -194,6 +211,22 @@ export interface DatabaseStore {
   }): Message;
   deleteMessage(msgId: number): { deleted: boolean; conversationId: number | null };
   markConversationRead(convId: number, userId: number): void;
+
+  createNotification(entry: {
+    userId: number;
+    orderId: number | null;
+    stageKey: string;
+    title: string;
+    body: string;
+  }): AppNotification;
+  listNotificationsForUser(userId: number, limit?: number): AppNotification[];
+  markNotificationRead(userId: number, notificationId: number): boolean;
+  markAllNotificationsRead(userId: number): number;
+  getVapidKeys(): { publicKey: string; privateKey: string } | null;
+  saveVapidKeys(publicKey: string, privateKey: string): { publicKey: string; privateKey: string };
+  upsertPushSubscription(userId: number, sub: PushSubscriptionPayload, userAgent: string): void;
+  listPushSubscriptionsForUser(userId: number): { endpoint: string; p256dh: string; auth: string }[];
+  deletePushSubscriptionByEndpoint(endpoint: string, userId?: number): boolean;
 }
 
 function nowIso(): string {
@@ -602,6 +635,36 @@ function createSqliteStore(db: any): DatabaseStore {
       attachment_name TEXT,
       attachment_type TEXT,
       reply_to_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      order_id INTEGER,
+      stage_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications (user_id, id DESC);
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS vapid_keys (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      public_key TEXT NOT NULL,
+      private_key TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
   `);
@@ -1200,6 +1263,9 @@ function createSqliteStore(db: any): DatabaseStore {
         messages: safeDump('messages'),
         backup_settings: safeDump('backup_settings'),
         backup_history: safeDump('backup_history'),
+        notifications: safeDump('notifications'),
+        push_subscriptions: safeDump('push_subscriptions'),
+        vapid_keys: safeDump('vapid_keys'),
       };
     },
 
@@ -1593,6 +1659,98 @@ function createSqliteStore(db: any): DatabaseStore {
         'UPDATE conversation_members SET last_read_message_id = MAX(last_read_message_id, ?) WHERE conversation_id = ? AND user_id = ?',
       ).run(maxId, convId, userId);
     },
+
+    createNotification(entry) {
+      const createdAt = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO notifications (user_id, order_id, stage_key, title, body, is_read, created_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(entry.userId, entry.orderId, entry.stageKey, entry.title, entry.body, createdAt);
+      return {
+        id: Number(info.lastInsertRowid),
+        userId: entry.userId,
+        orderId: entry.orderId,
+        stageKey: entry.stageKey,
+        title: entry.title,
+        body: entry.body,
+        isRead: false,
+        createdAt,
+      };
+    },
+    listNotificationsForUser(userId, limit = 60) {
+      const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+      const rows = db
+        .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT ?')
+        .all(userId, safeLimit);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => ({
+        id: r.id,
+        userId: r.user_id,
+        orderId: r.order_id ?? null,
+        stageKey: r.stage_key,
+        title: r.title,
+        body: r.body,
+        isRead: Boolean(r.is_read),
+        createdAt: r.created_at,
+      }));
+    },
+    markNotificationRead(userId, notificationId) {
+      const res = db
+        .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+        .run(notificationId, userId);
+      return res.changes > 0;
+    },
+    markAllNotificationsRead(userId) {
+      const res = db
+        .prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
+        .run(userId);
+      return res.changes;
+    },
+    getVapidKeys() {
+      const r = db.prepare('SELECT public_key, private_key FROM vapid_keys WHERE id = 1').get();
+      if (!r) return null;
+      return { publicKey: r.public_key, privateKey: r.private_key };
+    },
+    saveVapidKeys(publicKey, privateKey) {
+      db.prepare(
+        `INSERT INTO vapid_keys (id, public_key, private_key, created_at)
+         VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET public_key = excluded.public_key, private_key = excluded.private_key`,
+      ).run(publicKey, privateKey, nowIso());
+      return { publicKey, privateKey };
+    },
+    upsertPushSubscription(userId, sub, userAgent) {
+      db.prepare(
+        `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, user_agent, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           user_id = excluded.user_id,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           user_agent = excluded.user_agent,
+           created_at = excluded.created_at`,
+      ).run(userId, sub.endpoint, sub.keys.p256dh, sub.keys.auth, userAgent.slice(0, 300), nowIso());
+    },
+    listPushSubscriptionsForUser(userId) {
+      const rows = db
+        .prepare('SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?')
+        .all(userId);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return rows.map((r: any) => ({
+        endpoint: r.endpoint,
+        p256dh: r.p256dh,
+        auth: r.auth,
+      }));
+    },
+    deletePushSubscriptionByEndpoint(endpoint, userId) {
+      const res =
+        userId !== undefined
+          ? db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(endpoint, userId)
+          : db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+      return res.changes > 0;
+    },
   };
 }
 
@@ -1619,6 +1777,18 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       if (typeof parsed.counters.backupId !== 'number') {
         parsed.counters.backupId = parsed.backupHistory.reduce((max, r) => Math.max(max, r.id), 0);
       }
+      if (!Array.isArray(parsed.notifications)) {
+        parsed.notifications = [];
+      }
+      if (!Array.isArray(parsed.pushSubscriptions)) {
+        parsed.pushSubscriptions = [];
+      }
+      if (typeof parsed.counters.notificationId !== 'number') {
+        parsed.counters.notificationId = parsed.notifications.reduce((max, n) => Math.max(max, n.id), 0);
+      }
+      if (typeof parsed.counters.pushSubId !== 'number') {
+        parsed.counters.pushSubId = parsed.pushSubscriptions.reduce((max, s) => Math.max(max, s.id), 0);
+      }
       return parsed;
     }
     return {
@@ -1631,6 +1801,8 @@ function createJsonStore(jsonPath: string): DatabaseStore {
         messageId: 0,
         invoiceSeq: 1000,
         backupId: 0,
+        notificationId: 0,
+        pushSubId: 0,
       },
       users: [],
       workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
@@ -1638,6 +1810,9 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       domainSslSettings: { ...DEFAULT_DOMAIN_SSL_SETTINGS },
       backupSettings: { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] },
       backupHistory: [],
+      notifications: [],
+      pushSubscriptions: [],
+      vapidKeys: null,
       smsSettings: {
         isActive: true,
         provider: 'TEST',
@@ -1645,6 +1820,7 @@ function createJsonStore(jsonPath: string): DatabaseStore {
         username: '',
         senderLine: '10004346',
         patternCode: '',
+        patternVars: '',
       },
       smsLogs: [],
       orders: [],
@@ -2145,6 +2321,97 @@ function createJsonStore(jsonPath: string): DatabaseStore {
         .reduce((max, m) => Math.max(max, m.id), 0);
       conv.reads[userId] = Math.max(conv.reads[userId] ?? 0, maxId);
       persist();
+    },
+
+    createNotification(entry) {
+      state.counters.notificationId = (state.counters.notificationId || 0) + 1;
+      const item: AppNotification = {
+        id: state.counters.notificationId,
+        userId: entry.userId,
+        orderId: entry.orderId,
+        stageKey: entry.stageKey,
+        title: entry.title,
+        body: entry.body,
+        isRead: false,
+        createdAt: nowIso(),
+      };
+      if (!state.notifications) state.notifications = [];
+      state.notifications.unshift(item);
+      persist();
+      return item;
+    },
+    listNotificationsForUser(userId, limit = 60) {
+      return (state.notifications || [])
+        .filter((n) => n.userId === userId)
+        .slice(0, Math.max(1, Math.min(200, Math.floor(limit))));
+    },
+    markNotificationRead(userId, notificationId) {
+      const target = (state.notifications || []).find(
+        (n) => n.id === notificationId && n.userId === userId,
+      );
+      if (!target) return false;
+      target.isRead = true;
+      persist();
+      return true;
+    },
+    markAllNotificationsRead(userId) {
+      let count = 0;
+      for (const n of state.notifications || []) {
+        if (n.userId === userId && !n.isRead) {
+          n.isRead = true;
+          count += 1;
+        }
+      }
+      if (count > 0) persist();
+      return count;
+    },
+    getVapidKeys() {
+      return state.vapidKeys ? { ...state.vapidKeys } : null;
+    },
+    saveVapidKeys(publicKey, privateKey) {
+      state.vapidKeys = { publicKey, privateKey };
+      persist();
+      return { publicKey, privateKey };
+    },
+    upsertPushSubscription(userId, sub, userAgent) {
+      if (!state.pushSubscriptions) state.pushSubscriptions = [];
+      const existing = state.pushSubscriptions.find((s) => s.endpoint === sub.endpoint);
+      if (existing) {
+        existing.userId = userId;
+        existing.p256dh = sub.keys.p256dh;
+        existing.auth = sub.keys.auth;
+        existing.userAgent = userAgent.slice(0, 300);
+        existing.createdAt = nowIso();
+      } else {
+        state.counters.pushSubId = (state.counters.pushSubId || 0) + 1;
+        state.pushSubscriptions.push({
+          id: state.counters.pushSubId,
+          userId,
+          endpoint: sub.endpoint,
+          p256dh: sub.keys.p256dh,
+          auth: sub.keys.auth,
+          userAgent: userAgent.slice(0, 300),
+          createdAt: nowIso(),
+        });
+      }
+      persist();
+    },
+    listPushSubscriptionsForUser(userId) {
+      return (state.pushSubscriptions || [])
+        .filter((s) => s.userId === userId)
+        .map((s) => ({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }));
+    },
+    deletePushSubscriptionByEndpoint(endpoint, userId) {
+      const list = state.pushSubscriptions || [];
+      const before = list.length;
+      state.pushSubscriptions = list.filter(
+        (s) => !(s.endpoint === endpoint && (userId === undefined || s.userId === userId)),
+      );
+      if (state.pushSubscriptions.length !== before) {
+        persist();
+        return true;
+      }
+      return false;
     },
   };
 }

@@ -57,6 +57,15 @@ import {
   runSystemBackup,
   testCloudBackupUpload,
 } from './src/server/backupService.ts';
+import {
+  countUnreadNotifications,
+  validatePushSubscriptionPayload,
+} from './src/shared/notifications.ts';
+import {
+  getPublicVapidKey,
+  notifyUsers,
+  sendTestNotificationToUser,
+} from './src/server/notifications.ts';
 import { stampFinalInvoicePdf } from './src/server/pdf.ts';
 import { sendSingleSms, triggerWorkflowSmsAsync } from './src/server/sms.ts';
 
@@ -425,6 +434,19 @@ async function startServer(): Promise<void> {
       },
     });
 
+    notifyUsers({
+      store,
+      io,
+      userIds: [
+        ...dispatchers.map((d) => d.id),
+        ...(salesRep ? [salesRep.id] : []),
+      ],
+      orderId: order.id,
+      stageKey: 'READY_FOR_CUSTOMER',
+      title: `امضای مشتری ثبت شد (${order.invoiceNumber || order.orderCode})`,
+      body: `مشتری ${order.customerName} فاکتور به مبلغ ${formatToman(order.totalAmount)} تومان را امضا کرد.`,
+    });
+
     emitOrderUpdated(order.id);
     res.json({ order: updated });
   });
@@ -493,6 +515,16 @@ async function startServer(): Promise<void> {
       },
     });
 
+    notifyUsers({
+      store,
+      io,
+      userIds: salesManagers.map((m) => m.id),
+      orderId: order.id,
+      stageKey: 'PROFORMA_CREATED',
+      title: `پیش‌فاکتور جدید (${order.orderCode})`,
+      body: `${user.fullName} پیش‌فاکتور جدیدی برای ${order.customerName} به مبلغ ${formatToman(order.totalAmount)} تومان ثبت کرد.`,
+    });
+
     emitOrderUpdated(order.id);
     res.status(201).json({ order });
   });
@@ -548,6 +580,16 @@ async function startServer(): Promise<void> {
       },
     });
 
+    notifyUsers({
+      store,
+      io,
+      userIds: salesManagers.map((m) => m.id),
+      orderId: order.id,
+      stageKey: 'PROFORMA_CREATED',
+      title: `ارسال مجدد پیش‌فاکتور (${order.orderCode})`,
+      body: `${user.fullName} پیش‌فاکتور ${order.customerName} را اصلاح و مجدداً ارسال کرد.`,
+    });
+
     emitOrderUpdated(order.id);
     res.json({ order: updated });
   });
@@ -600,6 +642,15 @@ async function startServer(): Promise<void> {
           amount: formatToman(order.totalAmount),
         },
       });
+      notifyUsers({
+        store,
+        io,
+        userIds: financeUsers.map((u) => u.id),
+        orderId: order.id,
+        stageKey: 'PENDING_SALES_MANAGER_PROFORMA',
+        title: `پرونده در انتظار تایید مالی (${order.orderCode})`,
+        body: `پیش‌فاکتور ${order.customerName} (${formatToman(order.totalAmount)} تومان) توسط ${user.fullName} تایید و به واحد مالی ارسال شد.`,
+      });
     } else {
       const salesRep = store.getUserById(order.createdById);
       if (salesRep) {
@@ -614,6 +665,15 @@ async function startServer(): Promise<void> {
             amount: formatToman(order.totalAmount),
           },
           fallbackMessage: `پیش‌فاکتور سفارش ${order.orderCode} (${order.customerName}) توسط مدیر فروش رد شد. علت: ${notes}`,
+        });
+        notifyUsers({
+          store,
+          io,
+          userIds: [salesRep.id],
+          orderId: order.id,
+          stageKey: 'REJECTED_BY_SALES_MANAGER',
+          title: `رد پیش‌فاکتور (${order.orderCode})`,
+          body: `پیش‌فاکتور ${order.customerName} رد شد. علت: ${notes}`,
         });
       }
     }
@@ -679,6 +739,15 @@ async function startServer(): Promise<void> {
           amount: formatToman(order.totalAmount),
         },
       });
+      notifyUsers({
+        store,
+        io,
+        userIds: [salesRep.id],
+        orderId: order.id,
+        stageKey: 'PENDING_FINANCE',
+        title: `تایید واحد مالی (${order.orderCode})`,
+        body: `سفارش ${order.customerName} به صورت ${paymentLabel} تایید شد. منتظر تایید نهایی شما و حسابداری است.`,
+      });
     }
 
     emitOrderUpdated(order.id);
@@ -734,6 +803,16 @@ async function startServer(): Promise<void> {
         customer: order.customerName,
         amount: formatToman(order.totalAmount),
       },
+    });
+
+    notifyUsers({
+      store,
+      io,
+      userIds: managers.map((m) => m.id),
+      orderId: order.id,
+      stageKey: 'RETURNED_TO_SALES_REP',
+      title: `آماده تایید نهایی مدیر فروش (${order.orderCode})`,
+      body: `${user.fullName} هماهنگی حسابداری سفارش ${order.customerName} را تایید کرد.`,
     });
 
     emitOrderUpdated(order.id);
@@ -810,6 +889,17 @@ async function startServer(): Promise<void> {
           link: publicLink,
           token: order.publicToken,
         },
+      });
+
+      const archiveWatchers = store.listUsersByPermission('viewInvoiceArchive');
+      notifyUsers({
+        store,
+        io,
+        userIds: [order.createdById, ...archiveWatchers.map((u) => u.id)],
+        orderId: order.id,
+        stageKey: 'PENDING_FINAL_SALES_MANAGER',
+        title: `فاکتور رسمی صادر شد (${invoiceNumber})`,
+        body: `فاکتور سفارش ${order.customerName} به مبلغ ${formatToman(order.totalAmount)} تومان صادر و لینک امضا برای مشتری فعال شد.`,
       });
 
       emitOrderUpdated(order.id);
@@ -896,6 +986,16 @@ async function startServer(): Promise<void> {
       },
     });
 
+    notifyUsers({
+      store,
+      io,
+      userIds: warehouseUsers.map((w) => w.id),
+      orderId: order.id,
+      stageKey: 'CUSTOMER_APPROVED',
+      title: `سفارش جدید برای انبار (${order.invoiceNumber || order.orderCode})`,
+      body: `پرونده ${order.customerName} توسط ${user.fullName} جهت آماده‌سازی و ارسال به انبار ارجاع شد.`,
+    });
+
     emitOrderUpdated(order.id);
     res.json({ order: updated });
   });
@@ -964,6 +1064,18 @@ async function startServer(): Promise<void> {
         amount: formatToman(order.totalAmount),
       },
     });
+
+    if (salesRep) {
+      notifyUsers({
+        store,
+        io,
+        userIds: [salesRep.id],
+        orderId: order.id,
+        stageKey: 'PENDING_WAREHOUSE',
+        title: `تکمیل سفارش در انبار (${order.invoiceNumber || order.orderCode})`,
+        body: `سفارش ${order.customerName} به صورت ${typeLabel} تکمیل و پرونده بسته شد.`,
+      });
+    }
 
     emitOrderUpdated(order.id);
     res.json({ order: updated });
@@ -1776,6 +1888,85 @@ async function startServer(): Promise<void> {
     store.markConversationRead(convId, user.id);
     io.to(`user:${user.id}`).emit('conversation:updated', { conversationId: convId });
     res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Notifications & Web Push Routes (User-Scoped)
+  // ==========================================
+  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const notifications = store.listNotificationsForUser(user.id, 100);
+    const unreadCount = countUnreadNotifications(notifications);
+    res.json({ notifications, unreadCount });
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'شناسه اعلان معتبر نیست.' });
+      return;
+    }
+    const ok = store.markNotificationRead(user.id, id);
+    if (!ok) {
+      res.status(404).json({ error: 'اعلان یافت نشد.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const updated = store.markAllNotificationsRead(user.id);
+    res.json({ ok: true, updated });
+  });
+
+  app.get('/api/notifications/vapid-public-key', requireAuth, (_req, res) => {
+    try {
+      const publicKey = getPublicVapidKey(store);
+      res.json({ publicKey });
+    } catch (err) {
+      console.error('[PUSH] Failed to provide VAPID public key:', err);
+      res.status(500).json({ error: 'خطا در آماده‌سازی کلید اعلان مرورگر.' });
+    }
+  });
+
+  app.post('/api/notifications/push-subscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const validated = validatePushSubscriptionPayload(req.body?.subscription ?? req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'اطلاعات اشتراک اعلان مرورگر نامعتبر است.' });
+      return;
+    }
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 300) : '';
+    store.upsertPushSubscription(user.id, validated, userAgent);
+    res.status(201).json({ ok: true });
+  });
+
+  app.post('/api/notifications/push-unsubscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (!endpoint) {
+      res.status(400).json({ error: 'آدرس اشتراک اعلان ارسال نشده است.' });
+      return;
+    }
+    store.deletePushSubscriptionByEndpoint(endpoint, user.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/test', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    try {
+      const result = await sendTestNotificationToUser({
+        store,
+        io,
+        userId: user.id,
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[PUSH] Failed to send test notification:', err);
+      res.status(500).json({ error: 'ارسال اعلان آزمایشی انجام نشد.' });
+    }
   });
 
   // ==========================================

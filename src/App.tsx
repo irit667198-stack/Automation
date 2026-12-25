@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import {
@@ -12,13 +12,21 @@ import {
   type UserPublic,
   type WorkflowStageConfig,
 } from './shared/workflow';
+import {
+  extractOrderIdFromSearch,
+  type AppNotification,
+} from './shared/notifications';
 import { apiRequest } from './utils/api';
+import { useNotifications } from './hooks/useNotifications';
 import { AdminCmsPanel } from './components/AdminCmsPanel';
 import { BackupManagementView } from './components/BackupManagementView';
 import { InvoiceArchiveView } from './components/InvoiceArchiveView';
 import { LoginScreen } from './components/LoginScreen';
 import { MessengerView } from './components/MessengerView';
+import { NotificationCenter } from './components/NotificationCenter';
+import { NotificationToasts } from './components/NotificationToasts';
 import { PublicVerifyInvoicePage } from './components/PublicVerifyInvoicePage';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { WorkflowDashboard } from './components/WorkflowDashboard';
 
@@ -39,12 +47,30 @@ export default function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [stages, setStages] = useState<WorkflowStageConfig[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const [focusOrderId, setFocusOrderId] = useState<number | null>(() =>
+    extractOrderIdFromSearch(window.location.search),
+  );
 
   // Messenger state
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [onlineUserIds, setOnlineUserIds] = useState<number[]>([]);
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<number, Message[]>>({});
+
+  const handleOpenOrderFromNotification = useCallback((orderId: number) => {
+    setActiveTab('workflow');
+    setFocusOrderId(orderId);
+  }, []);
+
+  const notif = useNotifications({
+    token,
+    onOpenOrder: handleOpenOrderFromNotification,
+  });
+
+  const incomingNotifRef = useRef(notif.handleIncomingNotification);
+  useEffect(() => {
+    incomingNotifRef.current = notif.handleIncomingNotification;
+  }, [notif.handleIncomingNotification]);
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
@@ -161,6 +187,12 @@ export default function App() {
       }
     });
 
+    socket.on('notification:new', (payload: { notification?: AppNotification }) => {
+      if (payload?.notification) {
+        incomingNotifRef.current(payload.notification);
+      }
+    });
+
     return () => {
       socket.disconnect();
     };
@@ -230,20 +262,47 @@ export default function App() {
       />
 
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Mobile Header Bar */}
-        <header className="lg:hidden bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(true)}
-            aria-label="باز کردن منو"
-            className="p-2 text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
-          >
-            <Menu className="w-5 h-5" />
-          </button>
-          <span className="text-sm font-bold text-slate-900 truncate">
-            {systemSettings.companyName || systemSettings.systemTitle}
-          </span>
-          <span className="text-xs text-slate-500 truncate max-w-[110px]">{user.fullName}</span>
+        {/* Compact Top Header Bar (Desktop & Mobile) */}
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="باز کردن منو"
+              className="lg:hidden p-2 -mr-2 text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="text-sm font-bold text-slate-900 truncate">
+              {systemSettings.companyName || systemSettings.systemTitle}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <NotificationCenter
+              notifications={notif.notifications}
+              unreadCount={notif.unreadCount}
+              loading={notif.loading}
+              soundEnabled={notif.soundEnabled}
+              onToggleSound={notif.toggleSound}
+              permission={notif.permission}
+              pushSupported={notif.pushSupported}
+              pushSubscribed={notif.pushSubscribed}
+              pushBusy={notif.pushBusy}
+              statusMessage={notif.statusMessage}
+              onClearStatusMessage={notif.clearStatusMessage}
+              onEnablePush={() => void notif.enableDesktopAndPush()}
+              onDisablePush={() => void notif.disablePush()}
+              onSendTest={() => void notif.sendTestNotification()}
+              onMarkAsRead={(id) => void notif.markAsRead(id)}
+              onMarkAllRead={() => void notif.markAllAsRead()}
+              onOpenOrder={handleOpenOrderFromNotification}
+            />
+            <span className="hidden sm:inline text-xs text-slate-500 border-r border-slate-200 pr-2.5 mr-0.5 truncate max-w-[140px]">
+              {user.fullName}
+            </span>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto">
@@ -257,6 +316,13 @@ export default function App() {
               onRefresh={() => void fetchOrders(token)}
               onOrderUpdated={handleOrderUpdated}
               onOpenPublicVerify={(pubToken) => navigateSpa(`/verify-invoice/${pubToken}`)}
+              focusOrderId={focusOrderId}
+              onFocusOrderHandled={() => {
+                setFocusOrderId(null);
+                if (window.location.search.includes('orderId=')) {
+                  window.history.replaceState({}, '', window.location.pathname);
+                }
+              }}
             />
           )}
 
@@ -310,6 +376,20 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <NotificationToasts
+        toasts={notif.toasts}
+        onDismiss={notif.dismissToast}
+        onOpen={(toast) => {
+          notif.dismissToast(toast.id);
+          if (!toast.notification.isRead) {
+            void notif.markAsRead(toast.notification.id);
+          }
+          if (toast.notification.orderId) {
+            handleOpenOrderFromNotification(toast.notification.orderId);
+          }
+        }}
+      />
     </div>
   );
 }
