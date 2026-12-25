@@ -97,6 +97,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     username: '',
     senderLine: '',
     patternCode: '',
+    patternVars: '',
   });
   const [smsLogs, setSmsLogs] = useState<SmsLog[]>([]);
   const [smsSearch, setSmsSearch] = useState('');
@@ -275,6 +276,8 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
           description: stage.description,
           smsEnabled: stage.smsEnabled,
           smsTemplate: stage.smsTemplate,
+          smsPatternCode: stage.smsPatternCode || '',
+          smsPatternVars: stage.smsPatternVars || '',
         },
       });
       await loadStages();
@@ -685,6 +688,60 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                 />
               </div>
 
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    کد الگوی اختصاصی این مرحله (اختیاری - ملی‌پیامک / کاوه‌نگار)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={st.smsPatternCode || ''}
+                    onChange={(e) => {
+                      const next = [...stages];
+                      next[idx] = { ...st, smsPatternCode: e.target.value };
+                      setStages(next);
+                    }}
+                    placeholder="خالی = استفاده از کد الگوی عمومی"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono text-left"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    ترتیب متغیرهای الگو (جداشده با <code className="font-mono">;</code>)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={st.smsPatternVars || ''}
+                    onChange={(e) => {
+                      const next = [...stages];
+                      next[idx] = { ...st, smsPatternVars: e.target.value };
+                      setStages(next);
+                    }}
+                    placeholder={
+                      st.stepKey === 'PENDING_FINAL_SALES_MANAGER'
+                        ? 'customer;invoice_no;amount;token'
+                        : 'invoice_no;message'
+                    }
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono text-left"
+                  />
+                </div>
+                <p className="md:col-span-2 text-[11px] text-slate-500">
+                  متغیرهای قابل استفاده: <code className="font-mono" dir="ltr">invoice_no</code>،{' '}
+                  <code className="font-mono" dir="ltr">order_id</code>،{' '}
+                  <code className="font-mono" dir="ltr">customer</code>،{' '}
+                  <code className="font-mono" dir="ltr">amount</code>،{' '}
+                  <code className="font-mono" dir="ltr">token</code>،{' '}
+                  <code className="font-mono" dir="ltr">link</code>،{' '}
+                  <code className="font-mono" dir="ltr">message</code>.
+                  مثال الگو در ملی‌پیامک (فاکتور رسمی):{' '}
+                  <span className="font-medium text-slate-700">
+                    «مشتری گرامی {'{0}'}، فاکتور شماره {'{1}'} به مبلغ {'{2}'} تومان صادر شد.»
+                  </span>
+                </p>
+              </div>
+
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -802,6 +859,48 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
                 />
               </div>
+
+              {smsSettings.provider === 'MELIPAYAMAK' && (
+                <div className="sm:col-span-2 lg:col-span-3 bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="sms-pattern-vars" className="text-xs font-semibold text-slate-800">
+                      ترتیب متغیرهای الگوی عمومی ملی‌پیامک (جداشده با <code className="font-mono">;</code>)
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSmsSettings({ ...smsSettings, patternVars: 'invoice_no;message' })}
+                        className="px-2 py-0.5 text-[11px] bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-700 cursor-pointer"
+                      >
+                        فاکتور + متن پیام
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSmsSettings({ ...smsSettings, patternVars: 'invoice_no;customer;amount;message' })}
+                        className="px-2 py-0.5 text-[11px] bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-700 cursor-pointer"
+                      >
+                        فاکتور + مشتری + مبلغ + پیام
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSmsSettings({ ...smsSettings, patternVars: '' })}
+                        className="px-2 py-0.5 text-[11px] bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-500 cursor-pointer"
+                      >
+                        تک‌متغیره (قدیمی)
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    id="sms-pattern-vars"
+                    type="text"
+                    dir="ltr"
+                    value={smsSettings.patternVars || ''}
+                    onChange={(e) => setSmsSettings({ ...smsSettings, patternVars: e.target.value })}
+                    placeholder="مثال: invoice_no;message (خالی = ارسال فقط متن در {0})"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono text-left bg-white"
+                  />
+                </div>
+              )}
             </div>
 
             {/* Pattern Code Guide */}
@@ -835,15 +934,17 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                 </li>
                 <li>
                   <span className="font-semibold text-slate-900">ملی‌پیامک (Melipayamak):</span>{' '}
-                  شناسه عددی الگوی تاییدشده (<code className="font-mono text-[11px]" dir="ltr">bodyId</code>) در بخش «وب‌سرویس خدماتی» را وارد کنید. سامانه کل متن پیام را به‌عنوان متغیر{' '}
+                  شناسه عددی الگوی تاییدشده (<code className="font-mono text-[11px]" dir="ltr">bodyId</code>) را وارد کنید.
+                  ملی‌پیامک الگوهای تک‌متغیره مثل «اطلاع‌رسانی سامانه:{'{0}'}» را به دلیل نامشخص بودن موضوع فاکتور رد می‌کند؛
+                  حتماً عبارت ثابت مثل <strong>«فاکتور شماره {'{0}'}»</strong> را در متن الگو بنویسید و در فیلد بالا مقدار{' '}
                   <code className="inline-block px-1 py-0.5 bg-white border border-slate-200 rounded font-mono text-[11px]" dir="ltr">
-                    {'{0}'}
+                    invoice_no;message
                   </code>{' '}
-                  ارسال می‌کند. نمونه متن الگو:{' '}
-                  <span className="inline-flex items-center gap-1 font-medium text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded">
-                    <span>اطلاع‌رسانی سامانه:</span>
-                    <code className="font-mono text-[11px]" dir="ltr">{'{0}'}</code>
+                  را قرار دهید. نمونه الگوی قابل تایید:{' '}
+                  <span className="inline-block font-medium text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded mt-1">
+                    فاکتور شماره {'{0}'} — {'{1}'}
                   </span>
+                  {' '}(یا برای هر مرحله در تب «مدیریت مراحل گردش کار» کد الگوی اختصاصی ثبت کنید).
                 </li>
               </ul>
             </div>

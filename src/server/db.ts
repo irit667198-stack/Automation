@@ -119,7 +119,10 @@ export interface DatabaseStore {
   getWorkflowStage(stepKey: string): WorkflowStageConfig | null;
   updateWorkflowStage(
     stepKey: string,
-    patch: Pick<WorkflowStageConfig, 'title' | 'description' | 'smsEnabled' | 'smsTemplate'>,
+    patch: Pick<
+      WorkflowStageConfig,
+      'title' | 'description' | 'smsEnabled' | 'smsTemplate' | 'smsPatternCode' | 'smsPatternVars'
+    >,
   ): WorkflowStageConfig | null;
 
   getSystemSettings(): SystemSettings;
@@ -439,7 +442,9 @@ function createSqliteStore(db: any): DatabaseStore {
       title TEXT NOT NULL,
       description TEXT NOT NULL,
       sms_enabled INTEGER NOT NULL DEFAULT 1,
-      sms_template TEXT NOT NULL
+      sms_template TEXT NOT NULL,
+      sms_pattern_code TEXT NOT NULL DEFAULT '',
+      sms_pattern_vars TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS system_settings (
@@ -510,7 +515,8 @@ function createSqliteStore(db: any): DatabaseStore {
       api_key TEXT NOT NULL DEFAULT '',
       username TEXT NOT NULL DEFAULT '',
       sender_line TEXT NOT NULL DEFAULT '',
-      pattern_code TEXT NOT NULL DEFAULT ''
+      pattern_code TEXT NOT NULL DEFAULT '',
+      pattern_vars TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS sms_logs (
@@ -600,14 +606,38 @@ function createSqliteStore(db: any): DatabaseStore {
     );
   `);
 
+  // Safe schema migrations for existing SQLite databases
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const stageCols = db.prepare('PRAGMA table_info(workflow_stages)').all().map((c: any) => String(c.name));
+  if (!stageCols.includes('sms_pattern_code')) {
+    db.exec("ALTER TABLE workflow_stages ADD COLUMN sms_pattern_code TEXT NOT NULL DEFAULT ''");
+  }
+  if (!stageCols.includes('sms_pattern_vars')) {
+    db.exec("ALTER TABLE workflow_stages ADD COLUMN sms_pattern_vars TEXT NOT NULL DEFAULT ''");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const smsCols = db.prepare('PRAGMA table_info(sms_settings)').all().map((c: any) => String(c.name));
+  if (!smsCols.includes('pattern_vars')) {
+    db.exec("ALTER TABLE sms_settings ADD COLUMN pattern_vars TEXT NOT NULL DEFAULT ''");
+  }
+
   // Ensure default workflow stages, sms_settings, and sequences exist
   const stageCount = db.prepare('SELECT COUNT(*) as c FROM workflow_stages').get().c;
   if (stageCount === 0) {
     const insertStage = db.prepare(
-      'INSERT INTO workflow_stages (step_key, step_number, title, description, sms_enabled, sms_template) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO workflow_stages (step_key, step_number, title, description, sms_enabled, sms_template, sms_pattern_code, sms_pattern_vars) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     );
     for (const s of DEFAULT_WORKFLOW_STAGES) {
-      insertStage.run(s.stepKey, s.stepNumber, s.title, s.description, s.smsEnabled ? 1 : 0, s.smsTemplate);
+      insertStage.run(
+        s.stepKey,
+        s.stepNumber,
+        s.title,
+        s.description,
+        s.smsEnabled ? 1 : 0,
+        s.smsTemplate,
+        s.smsPatternCode || '',
+        s.smsPatternVars || '',
+      );
     }
   }
 
@@ -918,6 +948,8 @@ function createSqliteStore(db: any): DatabaseStore {
           description: r.description,
           smsEnabled: Boolean(r.sms_enabled),
           smsTemplate: r.sms_template,
+          smsPatternCode: r.sms_pattern_code || '',
+          smsPatternVars: r.sms_pattern_vars || '',
         }));
     },
     getWorkflowStage(stepKey) {
@@ -930,14 +962,24 @@ function createSqliteStore(db: any): DatabaseStore {
         description: r.description,
         smsEnabled: Boolean(r.sms_enabled),
         smsTemplate: r.sms_template,
+        smsPatternCode: r.sms_pattern_code || '',
+        smsPatternVars: r.sms_pattern_vars || '',
       };
     },
     updateWorkflowStage(stepKey, patch) {
       const res = db
         .prepare(
-          'UPDATE workflow_stages SET title = ?, description = ?, sms_enabled = ?, sms_template = ? WHERE step_key = ?',
+          'UPDATE workflow_stages SET title = ?, description = ?, sms_enabled = ?, sms_template = ?, sms_pattern_code = ?, sms_pattern_vars = ? WHERE step_key = ?',
         )
-        .run(patch.title, patch.description, patch.smsEnabled ? 1 : 0, patch.smsTemplate, stepKey);
+        .run(
+          patch.title,
+          patch.description,
+          patch.smsEnabled ? 1 : 0,
+          patch.smsTemplate,
+          (patch.smsPatternCode || '').trim(),
+          (patch.smsPatternVars || '').trim(),
+          stepKey,
+        );
       if (res.changes === 0) return null;
       return this.getWorkflowStage(stepKey);
     },
@@ -1170,11 +1212,12 @@ function createSqliteStore(db: any): DatabaseStore {
         username: r.username,
         senderLine: r.sender_line,
         patternCode: r.pattern_code,
+        patternVars: r.pattern_vars || '',
       };
     },
     updateSmsSettings(settings) {
       db.prepare(
-        'UPDATE sms_settings SET is_active = ?, provider = ?, api_key = ?, username = ?, sender_line = ?, pattern_code = ? WHERE id = 1',
+        'UPDATE sms_settings SET is_active = ?, provider = ?, api_key = ?, username = ?, sender_line = ?, pattern_code = ?, pattern_vars = ? WHERE id = 1',
       ).run(
         settings.isActive ? 1 : 0,
         settings.provider,
@@ -1182,6 +1225,7 @@ function createSqliteStore(db: any): DatabaseStore {
         settings.username,
         settings.senderLine,
         settings.patternCode,
+        (settings.patternVars || '').trim(),
       );
       return this.getSmsSettings();
     },
@@ -1763,6 +1807,8 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       stage.description = patch.description;
       stage.smsEnabled = patch.smsEnabled;
       stage.smsTemplate = patch.smsTemplate;
+      stage.smsPatternCode = (patch.smsPatternCode || '').trim();
+      stage.smsPatternVars = (patch.smsPatternVars || '').trim();
       persist();
       return stage;
     },
@@ -1834,10 +1880,10 @@ function createJsonStore(jsonPath: string): DatabaseStore {
     },
 
     getSmsSettings() {
-      return { ...state.smsSettings };
+      return { patternVars: '', ...state.smsSettings };
     },
     updateSmsSettings(settings) {
-      state.smsSettings = { ...settings };
+      state.smsSettings = { ...settings, patternVars: (settings.patternVars || '').trim() };
       persist();
       return { ...state.smsSettings };
     },

@@ -63,6 +63,8 @@ export interface WorkflowStageConfig {
   description: string;
   smsEnabled: boolean;
   smsTemplate: string;
+  smsPatternCode?: string;
+  smsPatternVars?: string;
 }
 
 export interface OrderAuditLog {
@@ -114,6 +116,7 @@ export interface SmsSettings {
   username: string;
   senderLine: string;
   patternCode: string;
+  patternVars?: string;
 }
 
 export interface SystemSettings {
@@ -388,6 +391,51 @@ export function renderSmsTemplate(
     const val = vars[key];
     return val !== undefined && val !== null ? String(val) : '';
   });
+}
+
+export function sanitizeMelipayamakValue(value: string): string {
+  // Melipayamak BaseServiceNumber splits multiple args by semicolon `;`
+  return value.replace(/;/g, '،').trim();
+}
+
+export function buildMelipayamakPatternText(
+  argsTemplate: string | undefined,
+  vars: Record<string, string | number | null | undefined>,
+  fallbackMessage: string,
+  fallbackCodeToken: string,
+): string {
+  const raw = (argsTemplate || '').trim();
+  if (!raw) {
+    return sanitizeMelipayamakValue(fallbackMessage);
+  }
+  const mergedVars: Record<string, string | number | null | undefined> = {
+    code: fallbackCodeToken,
+    message: fallbackMessage,
+    ...vars,
+  };
+  if (!mergedVars.invoice_no) {
+    mergedVars.invoice_no = mergedVars.order_id || fallbackCodeToken;
+  }
+  if (!mergedVars.order_id) {
+    mergedVars.order_id = mergedVars.invoice_no || fallbackCodeToken;
+  }
+
+  const segments = raw
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  if (segments.length === 0) {
+    return sanitizeMelipayamakValue(fallbackMessage);
+  }
+
+  return segments
+    .map((seg) => {
+      // Allow both bare variable names (e.g. "invoice_no") and template braces (e.g. "{invoice_no}")
+      const expr = /^[a-zA-Z0-9_]+$/.test(seg) ? `{${seg}}` : seg;
+      return sanitizeMelipayamakValue(renderSmsTemplate(expr, mergedVars));
+    })
+    .join(';');
 }
 
 export function toPersianDigits(input: string | number): string {

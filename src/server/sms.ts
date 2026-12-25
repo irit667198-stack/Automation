@@ -1,4 +1,9 @@
-import { renderSmsTemplate, type SmsLog, type SmsSettings } from '../shared/workflow.ts';
+import {
+  buildMelipayamakPatternText,
+  renderSmsTemplate,
+  type SmsLog,
+  type SmsSettings,
+} from '../shared/workflow.ts';
 import type { DatabaseStore } from './db.ts';
 
 export interface SendWorkflowSmsParams {
@@ -23,11 +28,6 @@ function sanitizeKavenegarToken(value: string | number | null | undefined): stri
   return cleaned || 'INFO';
 }
 
-function sanitizeMelipayamakText(value: string): string {
-  // Melipayamak BaseServiceNumber splits multiple args by semicolon `;`
-  return value.replace(/;/g, '،').trim();
-}
-
 export async function sendSingleSms(params: {
   settings: SmsSettings;
   mobile: string;
@@ -35,9 +35,26 @@ export async function sendSingleSms(params: {
   stageKey: string;
   message: string;
   codeToken?: string;
+  variables?: Record<string, string | number | null | undefined>;
+  patternCodeOverride?: string;
+  patternVarsOverride?: string;
 }): Promise<SingleSmsResult> {
-  const { settings, mobile, recipientName, stageKey, message, codeToken } = params;
-  const patternCode = settings.patternCode?.trim() || '';
+  const {
+    settings,
+    mobile,
+    recipientName,
+    stageKey,
+    message,
+    codeToken,
+    variables,
+    patternCodeOverride,
+    patternVarsOverride,
+  } = params;
+  const trimmedOverride = patternCodeOverride?.trim() || '';
+  const patternCode = trimmedOverride || settings.patternCode?.trim() || '';
+  const patternVars = trimmedOverride
+    ? (patternVarsOverride?.trim() || '')
+    : (settings.patternVars?.trim() || '');
 
   if (settings.provider === 'TEST') {
     const modeNote = patternCode ? ` (الگو: ${patternCode})` : '';
@@ -142,12 +159,18 @@ export async function sendSingleSms(params: {
             providerResponse: 'کد الگوی ملی‌پیامک (bodyId) باید یک عدد صحیح مثبت باشد.',
           };
         }
+        const patternText = buildMelipayamakPatternText(
+          patternVars,
+          variables || {},
+          message,
+          codeToken || stageKey,
+        );
         const form = new URLSearchParams({
           username: settings.username,
           password: settings.apiKey,
           to: mobile,
           bodyId: String(bodyId),
-          text: sanitizeMelipayamakText(message),
+          text: patternText,
         });
         const resp = await fetch('https://rest.payamak-panel.com/api/SendSMS/BaseServiceNumber', {
           method: 'POST',
@@ -250,6 +273,12 @@ async function dispatchSmsBatch(params: SendWorkflowSmsParams): Promise<void> {
       stageKey,
       message,
       codeToken,
+      variables: {
+        ...variables,
+        message,
+      },
+      patternCodeOverride: stage?.smsPatternCode,
+      patternVarsOverride: stage?.smsPatternVars,
     });
 
     store.createSmsLog({

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildMelipayamakPatternText,
   canPerformStep,
   formatToman,
   getDefaultPermissionsForRole,
@@ -121,4 +122,39 @@ test('SMS template rendering and Persian number formatting work cleanly', () => 
   assert.equal(rendered, 'مشتری شرکت پارس فاکتور INV-1405-1001 مبلغ ۱۲٬۵۰۰٬۰۰۰ لینک https://example.com/verify-invoice/abc');
   assert.equal(toPersianDigits('09120000001'), '۰۹۱۲۰۰۰۰۰۰۱');
   assert.ok(formatToman(12500000).length > 0);
+});
+
+test('buildMelipayamakPatternText handles single-var fallback, multi-var specs, and semicolon escaping', () => {
+  // Legacy empty argsTemplate sends sanitized single message
+  assert.equal(
+    buildMelipayamakPatternText('', {}, 'سلام; تست پیامک', 'INV-1405-1001'),
+    'سلام، تست پیامک',
+  );
+
+  // Two-variable pattern: invoice_no;message
+  assert.equal(
+    buildMelipayamakPatternText(
+      'invoice_no;message',
+      { order_id: 'ORD-1405-1001', invoice_no: 'INV-1405-1005' },
+      'سفارش شما تایید شد; ممنون',
+      'ORD-1405-1001',
+    ),
+    'INV-1405-1005;سفارش شما تایید شد، ممنون',
+  );
+
+  // Four-variable customer invoice pattern with braces
+  assert.equal(
+    buildMelipayamakPatternText(
+      '{customer};{invoice_no};{amount};{token}',
+      {
+        customer: 'شرکت پارس',
+        invoice_no: 'INV-1405-1009',
+        amount: '۸۲٬۵۰۰٬۰۰۰',
+        token: 'abc123token',
+      },
+      'fallback',
+      'ORD-1405-1009',
+    ),
+    'شرکت پارس;INV-1405-1009;۸۲٬۵۰۰٬۰۰۰;abc123token',
+  );
 });

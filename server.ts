@@ -421,6 +421,7 @@ async function startServer(): Promise<void> {
         customer: order.customerName,
         amount: formatToman(order.totalAmount),
         link: `${getActiveBaseUrl(req)}/verify-invoice/${order.publicToken}`,
+        token: order.publicToken,
       },
     });
 
@@ -807,6 +808,7 @@ async function startServer(): Promise<void> {
           customer: order.customerName,
           amount: formatToman(order.totalAmount),
           link: publicLink,
+          token: order.publicToken,
         },
       });
 
@@ -840,6 +842,7 @@ async function startServer(): Promise<void> {
         customer: order.customerName,
         amount: formatToman(order.totalAmount),
         link: publicLink,
+        token: order.publicToken,
       },
     });
 
@@ -1121,6 +1124,8 @@ async function startServer(): Promise<void> {
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
     const smsEnabled = Boolean(req.body?.smsEnabled);
     const smsTemplate = typeof req.body?.smsTemplate === 'string' ? req.body.smsTemplate : '';
+    const smsPatternCode = typeof req.body?.smsPatternCode === 'string' ? req.body.smsPatternCode.trim() : '';
+    const smsPatternVars = typeof req.body?.smsPatternVars === 'string' ? req.body.smsPatternVars.trim() : '';
     if (!title) {
       res.status(400).json({ error: 'عنوان فارسی مرحله نمی‌تواند خالی باشد.' });
       return;
@@ -1130,6 +1135,8 @@ async function startServer(): Promise<void> {
       description,
       smsEnabled,
       smsTemplate,
+      smsPatternCode,
+      smsPatternVars,
     });
     if (!updated) {
       res.status(404).json({ error: 'مرحله مورد نظر یافت نشد.' });
@@ -1469,6 +1476,7 @@ async function startServer(): Promise<void> {
       username: typeof req.body?.username === 'string' ? req.body.username.trim() : '',
       senderLine: typeof req.body?.senderLine === 'string' ? req.body.senderLine.trim() : '',
       patternCode: typeof req.body?.patternCode === 'string' ? req.body.patternCode.trim() : '',
+      patternVars: typeof req.body?.patternVars === 'string' ? req.body.patternVars.trim() : '',
     });
     res.json({ settings });
   });
@@ -1490,13 +1498,23 @@ async function startServer(): Promise<void> {
     }
 
     const recipientName = req.authUser?.fullName ? `تست (${req.authUser.fullName})` : 'تست مدیر سیستم';
+    const testLink = `${getActiveBaseUrl(req)}/verify-invoice/sample-token`;
     const result = await sendSingleSms({
       settings,
       mobile,
       recipientName,
       stageKey: 'ADMIN_TEST',
       message,
-      codeToken: 'TEST-1001',
+      codeToken: 'INV-1405-1001',
+      variables: {
+        order_id: 'ORD-1405-1001',
+        invoice_no: 'INV-1405-1001',
+        customer: 'مشتری آزمایشی',
+        amount: '۱,۲۵۰,۰۰۰',
+        token: 'sample-token',
+        link: testLink,
+        message,
+      },
     });
 
     const log = store.createSmsLog({
