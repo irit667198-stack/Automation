@@ -32,8 +32,9 @@ import { apiRequest } from '../utils/api';
 import { BackupManagementView } from './BackupManagementView';
 import { DomainSslTab } from './DomainSslTab';
 import { InvoiceArchiveView } from './InvoiceArchiveView';
+import { SepidarIntegrationView } from './SepidarIntegrationView';
 
-type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'backups' | 'domain' | 'system';
+type AdminTab = 'users' | 'invoices' | 'workflow' | 'sms' | 'messenger' | 'sepidar' | 'backups' | 'domain' | 'system';
 
 const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'createProforma', label: 'ثبت پیش‌فاکتور' },
@@ -45,6 +46,7 @@ const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'warehouseFulfillment', label: 'اقدام و تکمیل انبار' },
   { key: 'createOfficialChannels', label: 'ایجاد کانال‌های رسمی' },
   { key: 'viewInvoiceArchive', label: 'مشاهده و نظارت بر بایگانی فاکتورها' },
+  { key: 'viewSepidar', label: 'مشاهده اطلاعات حسابداری سپیدار' },
   { key: 'manageBackups', label: 'بکاپ‌گیری و دانلود نسخه پشتیبان' },
 ];
 
@@ -443,17 +445,18 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       </div>
 
-      {/* 8 CMS Tabs */}
-      <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full">
+      {/* 9 CMS Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl w-fit max-w-full">
         {(
           [
             { id: 'users', label: 'کاربران و دسترسی‌ها' },
-            { id: 'invoices', label: 'بایگانی و نظارت فاکتورها' },
-            { id: 'workflow', label: 'مدیریت مراحل گردش کار' },
-            { id: 'sms', label: 'تنظیمات پیامک و گزارشات' },
+            { id: 'invoices', label: 'بایگانی فاکتورها' },
+            { id: 'workflow', label: 'مراحل گردش کار' },
+            { id: 'sms', label: 'پیامک و گزارشات' },
             { id: 'messenger', label: 'مدیریت پیام‌رسان' },
-            { id: 'backups', label: 'بکاپ‌گیری و بازیابی' },
-            { id: 'domain', label: 'دامنه و گواهی SSL' },
+            { id: 'sepidar', label: 'اتصال سپیدار' },
+            { id: 'backups', label: 'بکاپ‌گیری' },
+            { id: 'domain', label: 'دامنه و SSL' },
             { id: 'system', label: 'مشخصات سامانه' },
           ] as { id: AdminTab; label: string }[]
         ).map((t) => (
@@ -461,7 +464,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
             key={t.id}
             type="button"
             onClick={() => setActiveTab(t.id)}
-            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            className={`px-3 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === t.id
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -540,7 +543,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                     </td>
                     {PERMISSION_LABELS.map((p) => {
                       const lockedForAdmin =
-                        u.role === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups');
+                        u.role === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups' || p.key === 'viewSepidar');
                       return (
                         <td key={p.key} className="py-3 px-2 text-center">
                           <input
@@ -1250,6 +1253,11 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
         </div>
       )}
 
+      {/* TAB: Sepidar ERP Integration */}
+      {activeTab === 'sepidar' && (
+        <SepidarIntegrationView token={token} isAdmin />
+      )}
+
       {/* TAB: Backup Management */}
       {activeTab === 'backups' && (
         <BackupManagementView token={token} user={currentUser} isAdmin />
@@ -1501,7 +1509,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {PERMISSION_LABELS.map((p) => {
                     const lockedForAdmin =
-                      formRole === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups');
+                      formRole === 'ADMIN' && (p.key === 'viewInvoiceArchive' || p.key === 'manageBackups' || p.key === 'viewSepidar');
                     return (
                       <label
                         key={p.key}

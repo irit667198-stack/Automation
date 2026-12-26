@@ -1,0 +1,442 @@
+import crypto from 'node:crypto';
+import {
+  normalizeSepidarBaseUrl,
+  normalizeSepidarCustomers,
+  normalizeSepidarInvoices,
+  normalizeSepidarItems,
+  normalizeSepidarQuotations,
+  normalizeSepidarStocks,
+  parseSepidarSerial,
+  type SepidarCustomer,
+  type SepidarInvoice,
+  type SepidarItem,
+  type SepidarQuotation,
+  type SepidarStock,
+} from '../shared/sepidar.ts';
+import type { DatabaseStore } from './db.ts';
+
+const REQUEST_TIMEOUT_MS = 12_000;
+const CACHE_TTL_MS = 60_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const resourceCache = new Map<string, CacheEntry<unknown>>();
+
+export function clearSepidarCache(): void {
+  resourceCache.clear();
+}
+
+function getCached<T>(key: string): T | null {
+  const entry = resourceCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    resourceCache.delete(key);
+    return null;
+  }
+  return entry.value as T;
+}
+
+function setCached<T>(key: string, value: T, ttlMs = CACHE_TTL_MS): void {
+  resourceCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+export function hashPasswordMd5(password: string): string {
+  return crypto.createHash('md5').update(password, 'utf8').digest('hex').toLowerCase();
+}
+
+export function buildRegisterDevicePayload(serialRaw: string): {
+  integrationId: number;
+  aesKey: Buffer;
+  body: { IntegrationID: number; Cypher: string; IV: string };
+} {
+  const parsed = parseSepidarSerial(serialRaw);
+  if (!parsed) {
+    throw new Error('سریال دستگاه سپیدار باید دقیقاً ۸ رقم معتبر باشد.');
+  }
+  const aesKey = Buffer.from(parsed.aesKeyUtf8, 'utf8');
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-128-cbc', aesKey, iv);
+  let encrypted = cipher.update(String(parsed.integrationId), 'utf8', 'base64');
+  encrypted += cipher.final('base64');
+  return {
+    integrationId: parsed.integrationId,
+    aesKey,
+    body: {
+      IntegrationID: parsed.integrationId,
+      Cypher: encrypted,
+      IV: iv.toString('base64'),
+    },
+  };
+}
+
+export function decryptRegisterDeviceResponse(
+  aesKey: Buffer,
+  cypherBase64: string,
+  ivBase64: string,
+): string {
+  const iv = Buffer.from(ivBase64, 'base64');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', aesKey, iv);
+  let decrypted = decipher.update(cypherBase64, 'base64', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted.trim();
+}
+
+function base64ToBase64Url(b64: string): string {
+  return b64.replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function parseRsaPublicKeyXmlToKeyObject(xml: string): crypto.KeyObject {
+  const modMatch = xml.match(/<Modulus>([^<]+)<\/Modulus>/i);
+  const expMatch = xml.match(/<Exponent>([^<]+)<\/Exponent>/i);
+  if (!modMatch || !expMatch) {
+    throw new Error('کلید عمومی دریافتی از سپیدار معتبر نیست (فرمت RSAKeyValue یافت نشد).');
+  }
+  const n = base64ToBase64Url(modMatch[1]);
+  const e = base64ToBase64Url(expMatch[1]);
+  return crypto.createPublicKey({
+    key: { kty: 'RSA', n, e },
+    format: 'jwk',
+  });
+}
+
+export function buildArbitraryCodeHeaders(publicKeyXml: string): {
+  ArbitraryCode: string;
+  EncArbitraryCode: string;
+} {
+  const publicKey = parseRsaPublicKeyXmlToKeyObject(publicKeyXml);
+  const arbitraryCode = crypto.randomUUID();
+  const encrypted = crypto.publicEncrypt(
+    {
+      key: publicKey,
+      padding: crypto.constants.RSA_PKCS1_PADDING,
+    },
+    Buffer.from(arbitraryCode, 'utf8'),
+  );
+  return {
+    ArbitraryCode: arbitraryCode,
+    EncArbitraryCode: encrypted.toString('base64'),
+  };
+}
+
+function friendlyNetworkError(err: unknown, baseUrl: string): string {
+  const e = err as { name?: string; message?: string; cause?: { code?: string; message?: string } };
+  const code = e?.cause?.code || '';
+  if (e?.name === 'AbortError' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') {
+    return `اتصال به سرور سپیدار (${baseUrl}) بیش از حد طول کشید. از روشن بودن سرویس‌دهنده سپیدار و دسترسی شبکه مطمئن شوید.`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return `پورت وب‌سرویس در آدرس ${baseUrl} پاسخ نمی‌دهد. بررسی کنید سپیدار در حالت سرویس‌دهنده فعال باشد و فایروال ویندوز پورت را نبسته باشد.`;
+  }
+  if (code === 'ENOTFOUND' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
+    return `دسترسی شبکه به سرور سپیدار (${baseUrl}) برقرار نشد.`;
+  }
+  return e?.message || 'خطای نامشخص در ارتباط با وب‌سرویس سپیدار.';
+}
+
+async function fetchJsonWithTimeout(url: string, init: RequestInit): Promise<{ status: number; json: unknown; text: string }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const text = await res.text();
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function extractApiErrorMessage(json: unknown, text: string, status: number): string {
+  if (json && typeof json === 'object') {
+    const obj = json as Record<string, unknown>;
+    const msg = obj.Message ?? obj.message ?? obj.Error ?? obj.error ?? obj.ExceptionMessage;
+    if (typeof msg === 'string' && msg.trim()) {
+      return `${msg.trim()} (کد ${status})`;
+    }
+  }
+  if (status === 401) return 'احراز هویت با سپیدار ناموفق بود. نام کاربری، رمز عبور یا ثبت دستگاه را بررسی کنید.';
+  if (status === 403) return 'کاربر سپیدار مجوز دسترسی به این بخش را ندارد.';
+  if (status === 404) return 'مسیر وب‌سرویس روی این نسخه سپیدار یافت نشد.';
+  return text.trim().slice(0, 200) || `خطای وب‌سرویس سپیدار (کد ${status})`;
+}
+
+export async function registerSepidarDevice(store: DatabaseStore): Promise<{ integrationId: number; registeredAt: string }> {
+  const settings = store.getSepidarSettings();
+  const baseUrl = normalizeSepidarBaseUrl(settings.baseUrl);
+  if (!baseUrl) {
+    throw new Error('آدرس سرور سپیدار معتبر نیست.');
+  }
+
+  const { integrationId, aesKey, body } = buildRegisterDevicePayload(settings.serial);
+  let res: { status: number; json: unknown; text: string };
+  try {
+    res = await fetchJsonWithTimeout(`${baseUrl}/api/Devices/Register/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        GenerationVersion: settings.generationVersion || '110',
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    const msg = friendlyNetworkError(err, baseUrl);
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  if (res.status < 200 || res.status >= 300 || !res.json || typeof res.json !== 'object') {
+    const msg = extractApiErrorMessage(res.json, res.text, res.status);
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  const payload = res.json as Record<string, unknown>;
+  const cypher = typeof payload.Cypher === 'string' ? payload.Cypher : '';
+  const iv = typeof payload.IV === 'string' ? payload.IV : '';
+  if (!cypher || !iv) {
+    const msg = 'پاسخ ثبت دستگاه سپیدار ناقص است (فیلد Cypher یا IV دریافت نشد).';
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  const publicKeyXml = decryptRegisterDeviceResponse(aesKey, cypher, iv);
+  // Validate XML key immediately so bad decryption fails fast
+  parseRsaPublicKeyXmlToKeyObject(publicKeyXml);
+
+  const registeredAt = new Date().toISOString();
+  store.updateSepidarSettings({
+    ...settings,
+    baseUrl,
+    integrationId,
+    publicKeyXml,
+    token: '',
+    tokenObtainedAt: null,
+    registeredAt,
+    lastError: null,
+  });
+  clearSepidarCache();
+  return { integrationId, registeredAt };
+}
+
+export async function loginSepidar(store: DatabaseStore): Promise<string> {
+  const settings = store.getSepidarSettings();
+  const baseUrl = normalizeSepidarBaseUrl(settings.baseUrl);
+  if (!baseUrl) throw new Error('آدرس سرور سپیدار معتبر نیست.');
+  if (!settings.publicKeyXml || !settings.integrationId) {
+    throw new Error('ابتدا باید دستگاه را از طریق دکمه «ثبت دستگاه در سپیدار» رجیستر کنید.');
+  }
+  if (!settings.username.trim() || !settings.password) {
+    throw new Error('نام کاربری و رمز عبور سپیدار ثبت نشده است.');
+  }
+
+  const arbHeaders = buildArbitraryCodeHeaders(settings.publicKeyXml);
+  let res: { status: number; json: unknown; text: string };
+  try {
+    res = await fetchJsonWithTimeout(`${baseUrl}/api/users/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        GenerationVersion: settings.generationVersion || '110',
+        IntegrationID: String(settings.integrationId),
+        ...arbHeaders,
+      },
+      body: JSON.stringify({
+        UserName: settings.username.trim(),
+        PasswordHash: hashPasswordMd5(settings.password),
+      }),
+    });
+  } catch (err) {
+    const msg = friendlyNetworkError(err, baseUrl);
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  if (res.status < 200 || res.status >= 300 || !res.json || typeof res.json !== 'object') {
+    const msg = extractApiErrorMessage(res.json, res.text, res.status);
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  const data = res.json as Record<string, unknown>;
+  const token = String(data.Token ?? data.token ?? data.accessToken ?? '').trim();
+  if (!token) {
+    const msg = 'ورود به سپیدار پاسخ داد اما توکن احراز هویت دریافت نشد.';
+    store.updateSepidarSettings({ ...settings, lastError: msg });
+    throw new Error(msg);
+  }
+
+  store.updateSepidarSettings({
+    ...settings,
+    token,
+    tokenObtainedAt: new Date().toISOString(),
+    lastError: null,
+  });
+  return token;
+}
+
+async function authenticatedGet(
+  store: DatabaseStore,
+  endpointPath: string,
+  allowRetry = true,
+): Promise<unknown> {
+  const settings = store.getSepidarSettings();
+  if (!settings.enabled) {
+    throw new Error('اتصال به سپیدار هنوز در پنل مدیریت فعال نشده است.');
+  }
+  const baseUrl = normalizeSepidarBaseUrl(settings.baseUrl);
+  if (!baseUrl) {
+    throw new Error('آدرس سرور سپیدار معتبر نیست.');
+  }
+  if (!settings.publicKeyXml || !settings.integrationId) {
+    throw new Error('دستگاه سپیدار هنوز ثبت (Register) نشده است.');
+  }
+
+  const token = settings.token || (await loginSepidar(store));
+  const arbHeaders = buildArbitraryCodeHeaders(settings.publicKeyXml);
+
+  let res: { status: number; json: unknown; text: string };
+  try {
+    res = await fetchJsonWithTimeout(`${baseUrl}${endpointPath}`, {
+      method: 'GET',
+      headers: {
+        GenerationVersion: settings.generationVersion || '110',
+        IntegrationID: String(settings.integrationId),
+        Authorization: `Bearer ${token}`,
+        ...arbHeaders,
+      },
+    });
+  } catch (err) {
+    const msg = friendlyNetworkError(err, baseUrl);
+    store.updateSepidarSettings({ ...store.getSepidarSettings(), lastError: msg });
+    throw new Error(msg);
+  }
+
+  if (res.status === 401 && allowRetry) {
+    store.updateSepidarSettings({ ...store.getSepidarSettings(), token: '', tokenObtainedAt: null });
+    await loginSepidar(store);
+    return authenticatedGet(store, endpointPath, false);
+  }
+
+  if (res.status < 200 || res.status >= 300) {
+    const msg = extractApiErrorMessage(res.json, res.text, res.status);
+    store.updateSepidarSettings({ ...store.getSepidarSettings(), lastError: msg });
+    throw new Error(msg);
+  }
+
+  store.updateSepidarSettings({
+    ...store.getSepidarSettings(),
+    lastSyncAt: new Date().toISOString(),
+    lastError: null,
+  });
+
+  return res.json;
+}
+
+export async function testSepidarConnection(store: DatabaseStore): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  stockCount: number;
+  message: string;
+}> {
+  const started = Date.now();
+  const settings = store.getSepidarSettings();
+  if (!settings.enabled) {
+    throw new Error('ابتدا گزینه «فعال‌سازی اتصال سپیدار» را روشن و ذخیره کنید.');
+  }
+  await loginSepidar(store);
+  const stocksRaw = await authenticatedGet(store, '/api/Stocks', false);
+  const stocks = normalizeSepidarStocks(stocksRaw);
+  const latencyMs = Date.now() - started;
+  return {
+    ok: true,
+    latencyMs,
+    stockCount: stocks.length,
+    message: `اتصال با سرور سپیدار برقرار شد (${stocks.length} انبار شناسایی شد، زمان پاسخ: ${latencyMs} میلی‌ثانیه).`,
+  };
+}
+
+export async function getSepidarCustomers(store: DatabaseStore, forceRefresh = false): Promise<SepidarCustomer[]> {
+  const key = 'customers';
+  if (!forceRefresh) {
+    const cached = getCached<SepidarCustomer[]>(key);
+    if (cached) return cached;
+  }
+  const raw = await authenticatedGet(store, '/api/Customers');
+  const normalized = normalizeSepidarCustomers(raw);
+  setCached(key, normalized);
+  return normalized;
+}
+
+export async function getSepidarStocks(store: DatabaseStore, forceRefresh = false): Promise<SepidarStock[]> {
+  const key = 'stocks';
+  if (!forceRefresh) {
+    const cached = getCached<SepidarStock[]>(key);
+    if (cached) return cached;
+  }
+  const raw = await authenticatedGet(store, '/api/Stocks');
+  const normalized = normalizeSepidarStocks(raw);
+  setCached(key, normalized);
+  return normalized;
+}
+
+export async function getSepidarItems(store: DatabaseStore, forceRefresh = false): Promise<SepidarItem[]> {
+  const key = 'items';
+  if (!forceRefresh) {
+    const cached = getCached<SepidarItem[]>(key);
+    if (cached) return cached;
+  }
+  const [itemsPayload, pricesPayload, inventoriesPayload, stocksPayload] = await Promise.all([
+    authenticatedGet(store, '/api/Items'),
+    authenticatedGet(store, '/api/PriceNoteItems').catch(() => []),
+    authenticatedGet(store, '/api/Items/Inventories').catch(() => []),
+    authenticatedGet(store, '/api/Stocks').catch(() => []),
+  ]);
+  const normalized = normalizeSepidarItems({
+    itemsPayload,
+    pricesPayload,
+    inventoriesPayload,
+    stocksPayload,
+  });
+  setCached(key, normalized);
+  return normalized;
+}
+
+export async function getSepidarQuotations(store: DatabaseStore, forceRefresh = false): Promise<SepidarQuotation[]> {
+  const key = 'quotations';
+  if (!forceRefresh) {
+    const cached = getCached<SepidarQuotation[]>(key);
+    if (cached) return cached;
+  }
+  const [raw, customers] = await Promise.all([
+    authenticatedGet(store, '/api/Quotations'),
+    getSepidarCustomers(store, forceRefresh).catch(() => [] as SepidarCustomer[]),
+  ]);
+  const customerMap = new Map(customers.map((c) => [c.id, c.title]));
+  const normalized = normalizeSepidarQuotations(raw, customerMap);
+  setCached(key, normalized);
+  return normalized;
+}
+
+export async function getSepidarInvoices(store: DatabaseStore, forceRefresh = false): Promise<SepidarInvoice[]> {
+  const key = 'invoices';
+  if (!forceRefresh) {
+    const cached = getCached<SepidarInvoice[]>(key);
+    if (cached) return cached;
+  }
+  const [raw, customers] = await Promise.all([
+    authenticatedGet(store, '/api/Invoices'),
+    getSepidarCustomers(store, forceRefresh).catch(() => [] as SepidarCustomer[]),
+  ]);
+  const customerMap = new Map(customers.map((c) => [c.id, c.title]));
+  const normalized = normalizeSepidarInvoices(raw, customerMap);
+  setCached(key, normalized);
+  return normalized;
+}

@@ -42,6 +42,7 @@ import {
   requireAdmin,
   requireBackupAccess,
   requireInvoiceReportAccess,
+  requireSepidarAccess,
   signToken,
   verifyPassword,
   verifyToken,
@@ -66,6 +67,22 @@ import {
   notifyUsers,
   sendTestNotificationToUser,
 } from './src/server/notifications.ts';
+import {
+  normalizeSepidarBaseUrl,
+  parseSepidarSerial,
+  toPublicSepidarSettings,
+  type SepidarAmountUnit,
+} from './src/shared/sepidar.ts';
+import {
+  clearSepidarCache,
+  getSepidarCustomers,
+  getSepidarInvoices,
+  getSepidarItems,
+  getSepidarQuotations,
+  getSepidarStocks,
+  registerSepidarDevice,
+  testSepidarConnection,
+} from './src/server/sepidarService.ts';
 import { stampFinalInvoicePdf } from './src/server/pdf.ts';
 import { sendSingleSms, triggerWorkflowSmsAsync } from './src/server/sms.ts';
 
@@ -1104,6 +1121,8 @@ async function startServer(): Promise<void> {
         typeof src.viewInvoiceArchive === 'boolean' ? src.viewInvoiceArchive : base.viewInvoiceArchive,
       manageBackups:
         typeof src.manageBackups === 'boolean' ? src.manageBackups : base.manageBackups,
+      viewSepidar:
+        typeof src.viewSepidar === 'boolean' ? src.viewSepidar : base.viewSepidar,
     };
   }
 
@@ -1888,6 +1907,204 @@ async function startServer(): Promise<void> {
     store.markConversationRead(convId, user.id);
     io.to(`user:${user.id}`).emit('conversation:updated', { conversationId: convId });
     res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Sepidar ERP Integration Routes
+  // ==========================================
+  app.get('/api/admin/sepidar/settings', requireAuth, requireAdmin, (_req, res) => {
+    const settings = store.getSepidarSettings();
+    res.json({ settings: toPublicSepidarSettings(settings) });
+  });
+
+  app.put('/api/admin/sepidar/settings', requireAuth, requireAdmin, (req, res) => {
+    const current = store.getSepidarSettings();
+    const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : current.enabled;
+    const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : current.baseUrl;
+    const baseUrl = normalizeSepidarBaseUrl(rawBaseUrl);
+    if (!baseUrl) {
+      res.status(400).json({ error: 'آدرس سرور سپیدار معتبر نیست (مثال: http://192.168.6.12:7373).' });
+      return;
+    }
+
+    let serial = current.serial;
+    let integrationId = current.integrationId;
+    let serialChanged = false;
+    const rawSerial = typeof req.body?.serial === 'string' ? req.body.serial.trim() : '';
+    if (rawSerial) {
+      const parsedSerial = parseSepidarSerial(rawSerial);
+      if (!parsedSerial) {
+        res.status(400).json({ error: 'سریال دستگاه سپیدار باید دقیقاً ۸ رقم عددی باشد.' });
+        return;
+      }
+      if (parsedSerial.serial !== current.serial) {
+        serialChanged = true;
+      }
+      serial = parsedSerial.serial;
+      integrationId = parsedSerial.integrationId;
+    } else if (enabled && !serial) {
+      res.status(400).json({ error: 'برای فعال‌سازی اتصال سپیدار، وارد کردن سریال ۸ رقمی دستگاه الزامی است.' });
+      return;
+    }
+
+    const generationVersionRaw =
+      typeof req.body?.generationVersion === 'string' ? req.body.generationVersion.trim() : current.generationVersion;
+    const generationVersion = /^\d{1,6}$/.test(generationVersionRaw) ? generationVersionRaw : current.generationVersion || '110';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : current.username;
+    const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const password = newPassword.length > 0 ? newPassword : current.password;
+    const amountUnit: SepidarAmountUnit =
+      req.body?.amountUnit === 'TOMAN' ? 'TOMAN' : req.body?.amountUnit === 'RIAL' ? 'RIAL' : current.amountUnit;
+
+    const endpointChanged = baseUrl !== current.baseUrl;
+    const credsChanged = username !== current.username || newPassword.length > 0;
+    const resetRegistration = endpointChanged || serialChanged;
+
+    const updated = store.updateSepidarSettings({
+      ...current,
+      enabled,
+      baseUrl,
+      serial,
+      integrationId,
+      generationVersion,
+      username,
+      password,
+      amountUnit,
+      publicKeyXml: resetRegistration ? '' : current.publicKeyXml,
+      registeredAt: resetRegistration ? null : current.registeredAt,
+      token: resetRegistration || credsChanged ? '' : current.token,
+      tokenObtainedAt: resetRegistration || credsChanged ? null : current.tokenObtainedAt,
+      lastError: resetRegistration ? null : current.lastError,
+    });
+
+    if (resetRegistration || credsChanged) {
+      clearSepidarCache();
+    }
+
+    res.json({ settings: toPublicSepidarSettings(updated) });
+  });
+
+  app.post('/api/admin/sepidar/register', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const result = await registerSepidarDevice(store);
+      res.json({
+        ok: true,
+        ...result,
+        settings: toPublicSepidarSettings(store.getSepidarSettings()),
+        message: `دستگاه با شناسه ${result.integrationId} با موفقیت در سپیدار ثبت شد.`,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/sepidar/test', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const result = await testSepidarConnection(store);
+      res.json({
+        ...result,
+        settings: toPublicSepidarSettings(store.getSepidarSettings()),
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Read-only Sepidar data endpoints (Admin + delegated viewSepidar users)
+  app.get('/api/sepidar/status', requireAuth, requireSepidarAccess, (_req, res) => {
+    const s = store.getSepidarSettings();
+    res.json({
+      enabled: s.enabled,
+      isRegistered: Boolean(s.publicKeyXml && s.integrationId),
+      amountUnit: s.amountUnit,
+      lastSyncAt: s.lastSyncAt,
+      lastError: s.lastError,
+    });
+  });
+
+  app.get('/api/sepidar/customers', requireAuth, requireSepidarAccess, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      let customers = await getSepidarCustomers(store, refresh);
+      if (q) {
+        customers = customers.filter(
+          (c) =>
+            c.title.toLowerCase().includes(q) ||
+            c.code.toLowerCase().includes(q) ||
+            c.phoneNumber.includes(q) ||
+            c.mobile.includes(q),
+        );
+      }
+      res.json({ customers, total: customers.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/sepidar/stocks', requireAuth, requireSepidarAccess, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const stocks = await getSepidarStocks(store, refresh);
+      res.json({ stocks, total: stocks.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/sepidar/items', requireAuth, requireSepidarAccess, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      let items = await getSepidarItems(store, refresh);
+      if (q) {
+        items = items.filter(
+          (it) =>
+            it.title.toLowerCase().includes(q) ||
+            it.code.toLowerCase().includes(q) ||
+            it.barcode.toLowerCase().includes(q),
+        );
+      }
+      res.json({ items, total: items.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/sepidar/quotations', requireAuth, requireSepidarAccess, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      let quotations = await getSepidarQuotations(store, refresh);
+      if (q) {
+        quotations = quotations.filter(
+          (row) =>
+            row.number.toLowerCase().includes(q) ||
+            row.customerTitle.toLowerCase().includes(q),
+        );
+      }
+      res.json({ quotations, total: quotations.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/sepidar/invoices', requireAuth, requireSepidarAccess, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      let invoices = await getSepidarInvoices(store, refresh);
+      if (q) {
+        invoices = invoices.filter(
+          (row) =>
+            row.number.toLowerCase().includes(q) ||
+            row.customerTitle.toLowerCase().includes(q),
+        );
+      }
+      res.json({ invoices, total: invoices.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
   });
 
   // ==========================================

@@ -28,6 +28,7 @@ export interface UserPermissions {
   createOfficialChannels: boolean;
   viewInvoiceArchive: boolean;
   manageBackups: boolean;
+  viewSepidar: boolean;
 }
 
 export interface UserPublic {
@@ -480,6 +481,13 @@ export function canTakeBackups(
   return user.role === 'ADMIN' || Boolean(user.permissions?.manageBackups);
 }
 
+export function canViewSepidar(
+  user: Pick<UserPublic, 'role' | 'permissions' | 'isActive'>,
+): boolean {
+  if (!user.isActive) return false;
+  return user.role === 'ADMIN' || Boolean(user.permissions?.viewSepidar);
+}
+
 export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
   switch (role) {
     case 'ADMIN':
@@ -494,6 +502,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: true,
         viewInvoiceArchive: true,
         manageBackups: true,
+        viewSepidar: true,
       };
     case 'SALES_REP':
       return {
@@ -507,6 +516,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: false,
         viewInvoiceArchive: false,
         manageBackups: false,
+        viewSepidar: false,
       };
     case 'SALES_MANAGER':
       return {
@@ -520,6 +530,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: true,
         viewInvoiceArchive: false,
         manageBackups: false,
+        viewSepidar: false,
       };
     case 'FINANCE':
       return {
@@ -533,6 +544,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: false,
         viewInvoiceArchive: false,
         manageBackups: false,
+        viewSepidar: false,
       };
     case 'DISPATCHER':
       return {
@@ -546,6 +558,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: false,
         viewInvoiceArchive: false,
         manageBackups: false,
+        viewSepidar: false,
       };
     case 'WAREHOUSE':
       return {
@@ -559,6 +572,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: false,
         viewInvoiceArchive: false,
         manageBackups: false,
+        viewSepidar: false,
       };
     case 'INVOICE_AUDITOR':
       return {
@@ -572,6 +586,7 @@ export function getDefaultPermissionsForRole(role: UserRole): UserPermissions {
         createOfficialChannels: false,
         viewInvoiceArchive: true,
         manageBackups: false,
+        viewSepidar: false,
       };
   }
 }

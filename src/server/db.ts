@@ -34,6 +34,11 @@ import type {
   AppNotification,
   PushSubscriptionPayload,
 } from '../shared/notifications.ts';
+import {
+  DEFAULT_SEPIDAR_SETTINGS,
+  type SepidarAmountUnit,
+  type SepidarSettings,
+} from '../shared/sepidar.ts';
 import { hashPassword } from './auth.ts';
 import { generateSampleProformaPdf } from './pdf.ts';
 
@@ -62,6 +67,7 @@ interface JsonDbState {
   domainSslSettings?: DomainSslSettings;
   backupSettings?: BackupSettings;
   backupHistory?: BackupRecord[];
+  sepidarSettings?: SepidarSettings;
   notifications?: AppNotification[];
   pushSubscriptions?: {
     id: number;
@@ -147,6 +153,9 @@ export interface DatabaseStore {
 
   getDomainSslSettings(): DomainSslSettings;
   updateDomainSslSettings(settings: DomainSslSettings): DomainSslSettings;
+
+  getSepidarSettings(): SepidarSettings;
+  updateSepidarSettings(settings: SepidarSettings): SepidarSettings;
 
   getBackupSettings(): BackupSettings;
   updateBackupSettings(settings: BackupSettings): BackupSettings;
@@ -250,6 +259,12 @@ function normalizeUserPermissions(role: UserRole, raw: Partial<UserPermissions> 
         : typeof raw?.manageBackups === 'boolean'
           ? raw.manageBackups
           : defaults.manageBackups,
+    viewSepidar:
+      role === 'ADMIN'
+        ? true
+        : typeof raw?.viewSepidar === 'boolean'
+          ? raw.viewSepidar
+          : defaults.viewSepidar,
   };
 }
 
@@ -522,6 +537,24 @@ function createSqliteStore(db: any): DatabaseStore {
       last_scheduled_slot TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS sepidar_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL DEFAULT 0,
+      base_url TEXT NOT NULL DEFAULT 'http://192.168.6.12:7373',
+      serial TEXT NOT NULL DEFAULT '',
+      integration_id INTEGER,
+      generation_version TEXT NOT NULL DEFAULT '110',
+      username TEXT NOT NULL DEFAULT '',
+      password TEXT NOT NULL DEFAULT '',
+      public_key_xml TEXT NOT NULL DEFAULT '',
+      token TEXT NOT NULL DEFAULT '',
+      token_obtained_at TEXT,
+      registered_at TEXT,
+      last_sync_at TEXT,
+      last_error TEXT,
+      amount_unit TEXT NOT NULL DEFAULT 'RIAL'
+    );
+
     CREATE TABLE IF NOT EXISTS backup_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       filename TEXT NOT NULL,
@@ -731,6 +764,32 @@ function createSqliteStore(db: any): DatabaseStore {
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslStatus,
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslMessage,
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslUpdatedAt,
+    );
+  }
+
+  const sepidarSettingsRow = db.prepare('SELECT id FROM sepidar_settings WHERE id = 1').get();
+  if (!sepidarSettingsRow) {
+    db.prepare(
+      `INSERT INTO sepidar_settings (
+        id, enabled, base_url, serial, integration_id, generation_version,
+        username, password, public_key_xml, token, token_obtained_at,
+        registered_at, last_sync_at, last_error, amount_unit
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      DEFAULT_SEPIDAR_SETTINGS.enabled ? 1 : 0,
+      DEFAULT_SEPIDAR_SETTINGS.baseUrl,
+      DEFAULT_SEPIDAR_SETTINGS.serial,
+      DEFAULT_SEPIDAR_SETTINGS.integrationId,
+      DEFAULT_SEPIDAR_SETTINGS.generationVersion,
+      DEFAULT_SEPIDAR_SETTINGS.username,
+      DEFAULT_SEPIDAR_SETTINGS.password,
+      DEFAULT_SEPIDAR_SETTINGS.publicKeyXml,
+      DEFAULT_SEPIDAR_SETTINGS.token,
+      DEFAULT_SEPIDAR_SETTINGS.tokenObtainedAt,
+      DEFAULT_SEPIDAR_SETTINGS.registeredAt,
+      DEFAULT_SEPIDAR_SETTINGS.lastSyncAt,
+      DEFAULT_SEPIDAR_SETTINGS.lastError,
+      DEFAULT_SEPIDAR_SETTINGS.amountUnit,
     );
   }
 
@@ -1105,6 +1164,63 @@ function createSqliteStore(db: any): DatabaseStore {
       return this.getDomainSslSettings();
     },
 
+    getSepidarSettings() {
+      const r = db.prepare('SELECT * FROM sepidar_settings WHERE id = 1').get();
+      if (!r) return { ...DEFAULT_SEPIDAR_SETTINGS };
+      return {
+        enabled: Boolean(r.enabled),
+        baseUrl: r.base_url || DEFAULT_SEPIDAR_SETTINGS.baseUrl,
+        serial: r.serial || '',
+        integrationId: r.integration_id === null || r.integration_id === undefined ? null : Number(r.integration_id),
+        generationVersion: r.generation_version || '110',
+        username: r.username || '',
+        password: r.password || '',
+        publicKeyXml: r.public_key_xml || '',
+        token: r.token || '',
+        tokenObtainedAt: r.token_obtained_at || null,
+        registeredAt: r.registered_at || null,
+        lastSyncAt: r.last_sync_at || null,
+        lastError: r.last_error || null,
+        amountUnit: (r.amount_unit === 'TOMAN' ? 'TOMAN' : 'RIAL') as SepidarAmountUnit,
+      };
+    },
+    updateSepidarSettings(settings) {
+      db.prepare(
+        `UPDATE sepidar_settings SET
+          enabled = ?,
+          base_url = ?,
+          serial = ?,
+          integration_id = ?,
+          generation_version = ?,
+          username = ?,
+          password = ?,
+          public_key_xml = ?,
+          token = ?,
+          token_obtained_at = ?,
+          registered_at = ?,
+          last_sync_at = ?,
+          last_error = ?,
+          amount_unit = ?
+         WHERE id = 1`,
+      ).run(
+        settings.enabled ? 1 : 0,
+        settings.baseUrl,
+        settings.serial,
+        settings.integrationId,
+        settings.generationVersion,
+        settings.username,
+        settings.password,
+        settings.publicKeyXml,
+        settings.token,
+        settings.tokenObtainedAt,
+        settings.registeredAt,
+        settings.lastSyncAt,
+        settings.lastError,
+        settings.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL',
+      );
+      return this.getSepidarSettings();
+    },
+
     getBackupSettings() {
       const r = db.prepare('SELECT * FROM backup_settings WHERE id = 1').get();
       if (!r) return { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] };
@@ -1253,6 +1369,7 @@ function createSqliteStore(db: any): DatabaseStore {
         workflow_stages: safeDump('workflow_stages'),
         system_settings: safeDump('system_settings'),
         domain_ssl_settings: safeDump('domain_ssl_settings'),
+        sepidar_settings: safeDump('sepidar_settings'),
         sms_settings: safeDump('sms_settings'),
         sms_logs: safeDump('sms_logs'),
         sequences: safeDump('sequences'),
@@ -1768,6 +1885,9 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       if (!parsed.domainSslSettings) {
         parsed.domainSslSettings = { ...DEFAULT_DOMAIN_SSL_SETTINGS };
       }
+      if (!parsed.sepidarSettings) {
+        parsed.sepidarSettings = { ...DEFAULT_SEPIDAR_SETTINGS };
+      }
       if (!parsed.backupSettings) {
         parsed.backupSettings = { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] };
       }
@@ -1808,6 +1928,7 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       workflowStages: DEFAULT_WORKFLOW_STAGES.map((s) => ({ ...s })),
       systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
       domainSslSettings: { ...DEFAULT_DOMAIN_SSL_SETTINGS },
+      sepidarSettings: { ...DEFAULT_SEPIDAR_SETTINGS },
       backupSettings: { ...DEFAULT_BACKUP_SETTINGS, scheduleTimes: [...DEFAULT_BACKUP_SETTINGS.scheduleTimes] },
       backupHistory: [],
       notifications: [],
@@ -2005,6 +2126,15 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       state.domainSslSettings = { ...settings };
       persist();
       return { ...state.domainSslSettings };
+    },
+
+    getSepidarSettings() {
+      return { ...DEFAULT_SEPIDAR_SETTINGS, ...(state.sepidarSettings || {}) };
+    },
+    updateSepidarSettings(settings) {
+      state.sepidarSettings = { ...settings };
+      persist();
+      return this.getSepidarSettings();
     },
 
     getBackupSettings() {

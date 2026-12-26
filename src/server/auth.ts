@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { NextFunction, Request, Response } from 'express';
-import { canTakeBackups, canViewInvoiceArchive, type UserPublic } from '../shared/workflow.ts';
+import {
+  canTakeBackups,
+  canViewInvoiceArchive,
+  canViewSepidar,
+  type UserPublic,
+} from '../shared/workflow.ts';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -106,6 +111,16 @@ export function requireBackupAccess(req: AuthenticatedRequest, res: Response, ne
   if (!req.authUser || !canTakeBackups(req.authUser)) {
     res.status(403).json({
       error: 'دسترسی به پشتیبان‌گیری برای حساب کاربری شما فعال نشده است.',
+    });
+    return;
+  }
+  next();
+}
+
+export function requireSepidarAccess(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || !canViewSepidar(req.authUser)) {
+    res.status(403).json({
+      error: 'دسترسی به اطلاعات سپیدار برای حساب کاربری شما فعال نشده است.',
     });
     return;
   }

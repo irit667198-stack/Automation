@@ -4,6 +4,7 @@ import { io, type Socket } from 'socket.io-client';
 import {
   canTakeBackups,
   canViewInvoiceArchive,
+  canViewSepidar,
   DEFAULT_SYSTEM_SETTINGS,
   type Conversation,
   type Message,
@@ -27,6 +28,7 @@ import { NotificationCenter } from './components/NotificationCenter';
 import { NotificationToasts } from './components/NotificationToasts';
 import { PublicVerifyInvoicePage } from './components/PublicVerifyInvoicePage';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SepidarIntegrationView } from './components/SepidarIntegrationView';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { WorkflowDashboard } from './components/WorkflowDashboard';
 
@@ -357,6 +359,10 @@ export default function App() {
               onOrderUpdated={handleOrderUpdated}
               onOpenPublicVerify={(pubToken) => navigateSpa(`/verify-invoice/${pubToken}`)}
             />
+          )}
+
+          {activeTab === 'sepidar' && canViewSepidar(user) && (
+            <SepidarIntegrationView token={token} isAdmin={user.role === 'ADMIN'} standalone />
           )}
 
           {activeTab === 'backups' && canTakeBackups(user) && (

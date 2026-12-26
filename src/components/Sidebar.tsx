@@ -3,6 +3,7 @@ import {
   ClipboardList,
   DatabaseBackup,
   FileSearch,
+  Link2,
   LogOut,
   MessageSquare,
   Settings2,
@@ -12,13 +13,14 @@ import {
 import {
   canTakeBackups,
   canViewInvoiceArchive,
+  canViewSepidar,
   ROLE_LABELS_FA,
   toPersianDigits,
   type SystemSettings,
   type UserPublic,
 } from '../shared/workflow';
 
-export type ActiveTab = 'workflow' | 'messenger' | 'invoices' | 'backups' | 'admin';
+export type ActiveTab = 'workflow' | 'messenger' | 'invoices' | 'sepidar' | 'backups' | 'admin';
 
 interface SidebarProps {
   user: UserPublic;
@@ -69,6 +71,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'نظارت بر فاکتورها',
       icon: <FileSearch className="w-4 h-4 shrink-0" />,
       visible: user.role !== 'ADMIN' && canViewInvoiceArchive(user),
+    },
+    {
+      id: 'sepidar',
+      label: 'اطلاعات سپیدار',
+      icon: <Link2 className="w-4 h-4 shrink-0" />,
+      visible: user.role !== 'ADMIN' && canViewSepidar(user),
     },
     {
       id: 'backups',
