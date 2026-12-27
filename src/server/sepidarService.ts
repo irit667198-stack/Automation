@@ -492,8 +492,6 @@ async function authenticatedGetWithFallback(
   endpointPaths: string[],
   resourceLabel: string,
 ): Promise<unknown> {
-  const settings = store.getSepidarSettings();
-  const baseUrl = settings.baseUrl.replace(/\/+$/, '');
   let lastErr: Error | null = null;
   for (const path of endpointPaths) {
     try {
@@ -509,7 +507,7 @@ async function authenticatedGetWithFallback(
   const lastMsg = lastErr?.message || '';
   if (lastMsg.includes('404') || lastMsg.includes('پیدا نشد') || lastMsg.includes('یافت نشد')) {
     throw new Error(
-      `مسیر دریافت ${resourceLabel} در این نسخه یا لایسنس سپیدار فعال نیست (کد 404). برای بررسی مسیرهای فعال می‌توانید آدرس ${baseUrl}/swagger را روی سرور سپیدار باز کنید.`,
+      `مسیر دریافت ${resourceLabel} در این نسخه یا لایسنس سپیدار فعال نیست (کد 404). می‌توانید عدد نسخه API یا فعال بودن وب‌سرویس ${resourceLabel} را با پشتیبانی سپیدار بررسی کنید.`,
     );
   }
   throw lastErr || new Error(`مسیر دریافت ${resourceLabel} در سپیدار یافت نشد.`);
