@@ -10,6 +10,8 @@ import {
   parseSepidarSerial,
   toPublicSepidarSettings,
   unwrapSepidarList,
+  uuidToDotNetGuidBytesLE,
+  uuidToRawBytesBE,
 } from './sepidar.ts';
 
 test('normalizeSepidarBaseUrl allows LAN HTTP URLs and blocks metadata or non-http schemes', () => {
@@ -92,4 +94,13 @@ test('unwrapSepidarList and normalizers handle paginated envelopes and Sepidar A
   const invoices = normalizeSepidarInvoices([{ InvoiceID: 9, Number: '202', CustomerRef: 10, QuotationRef: 7, NetPrice: 5000000 }], map);
   assert.equal(invoices[0].quotationRef, 7);
   assert.equal(invoices[0].customerTitle, 'شرکت پارس');
+});
+
+test('uuidToRawBytesBE and uuidToDotNetGuidBytesLE produce exact 16-byte RFC and .NET Guid layouts', () => {
+  const sample = '01020304-0506-0708-090a-0b0c0d0e0f10';
+  const be = Buffer.from(uuidToRawBytesBE(sample)).toString('hex');
+  assert.equal(be, '0102030405060708090a0b0c0d0e0f10');
+  const le = Buffer.from(uuidToDotNetGuidBytesLE(sample)).toString('hex');
+  assert.equal(le, '0403020106050807090a0b0c0d0e0f10');
+  assert.throws(() => uuidToRawBytesBE('not-a-uuid'));
 });

@@ -1,4 +1,5 @@
 export type SepidarAmountUnit = 'RIAL' | 'TOMAN';
+export type SepidarEncMode = 'raw_be' | 'raw_le' | 'utf8' | 'raw_be_oaep' | 'raw_le_oaep';
 
 export interface SepidarSettings {
   enabled: boolean;
@@ -15,6 +16,7 @@ export interface SepidarSettings {
   lastSyncAt: string | null;
   lastError: string | null;
   amountUnit: SepidarAmountUnit;
+  encMode?: SepidarEncMode;
 }
 
 export interface SepidarPublicSettings {
@@ -50,6 +52,7 @@ export const DEFAULT_SEPIDAR_SETTINGS: SepidarSettings = {
   lastSyncAt: null,
   lastError: null,
   amountUnit: 'RIAL',
+  encMode: 'raw_be',
 };
 
 export interface SepidarCustomer {
@@ -199,6 +202,44 @@ export function parseSepidarSerial(raw: string): {
     integrationId,
     aesKeyUtf8: serial.repeat(2),
   };
+}
+
+/**
+ * Converts a standard UUID string to 16 raw big-endian bytes (RFC 4122 / Python uuid.bytes).
+ */
+export function uuidToRawBytesBE(uuid: string): Uint8Array {
+  const hex = uuid.replace(/-/g, '').trim();
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
+    throw new Error('Invalid UUID format');
+  }
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Converts a standard UUID string to 16 raw little-endian .NET Guid.ToByteArray() bytes.
+ * First 3 segments are reversed (4, 2, 2 bytes); last 2 segments stay big-endian (8 bytes).
+ */
+export function uuidToDotNetGuidBytesLE(uuid: string): Uint8Array {
+  const be = uuidToRawBytesBE(uuid);
+  const out = new Uint8Array(16);
+  // Data1 (4 bytes LE)
+  out[0] = be[3];
+  out[1] = be[2];
+  out[2] = be[1];
+  out[3] = be[0];
+  // Data2 (2 bytes LE)
+  out[4] = be[5];
+  out[5] = be[4];
+  // Data3 (2 bytes LE)
+  out[6] = be[7];
+  out[7] = be[6];
+  // Data4 (8 bytes BE)
+  out.set(be.subarray(8, 16), 8);
+  return out;
 }
 
 export function unwrapSepidarList(payload: unknown): Record<string, unknown>[] {

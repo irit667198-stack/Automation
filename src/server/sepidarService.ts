@@ -7,7 +7,10 @@ import {
   normalizeSepidarQuotations,
   normalizeSepidarStocks,
   parseSepidarSerial,
+  uuidToDotNetGuidBytesLE,
+  uuidToRawBytesBE,
   type SepidarCustomer,
+  type SepidarEncMode,
   type SepidarInvoice,
   type SepidarItem,
   type SepidarQuotation,
@@ -102,23 +105,65 @@ export function parseRsaPublicKeyXmlToKeyObject(xml: string): crypto.KeyObject {
   });
 }
 
-export function buildArbitraryCodeHeaders(publicKeyXml: string): {
+const ENC_MODE_ORDER: readonly SepidarEncMode[] = [
+  'raw_be',
+  'raw_le',
+  'utf8',
+  'raw_be_oaep',
+  'raw_le_oaep',
+] as const;
+
+export function buildArbitraryCodeHeaders(
+  publicKeyXml: string,
+  mode: SepidarEncMode = 'raw_be',
+): {
   ArbitraryCode: string;
   EncArbitraryCode: string;
 } {
   const publicKey = parseRsaPublicKeyXmlToKeyObject(publicKeyXml);
   const arbitraryCode = crypto.randomUUID();
+
+  let plainBytes: Buffer;
+  let padding: number = crypto.constants.RSA_PKCS1_PADDING;
+
+  if (mode === 'raw_be') {
+    plainBytes = Buffer.from(uuidToRawBytesBE(arbitraryCode));
+  } else if (mode === 'raw_le') {
+    plainBytes = Buffer.from(uuidToDotNetGuidBytesLE(arbitraryCode));
+  } else if (mode === 'raw_be_oaep') {
+    plainBytes = Buffer.from(uuidToRawBytesBE(arbitraryCode));
+    padding = crypto.constants.RSA_PKCS1_OAEP_PADDING;
+  } else if (mode === 'raw_le_oaep') {
+    plainBytes = Buffer.from(uuidToDotNetGuidBytesLE(arbitraryCode));
+    padding = crypto.constants.RSA_PKCS1_OAEP_PADDING;
+  } else {
+    plainBytes = Buffer.from(arbitraryCode, 'utf8');
+  }
+
   const encrypted = crypto.publicEncrypt(
     {
       key: publicKey,
-      padding: crypto.constants.RSA_PKCS1_PADDING,
+      padding,
     },
-    Buffer.from(arbitraryCode, 'utf8'),
+    plainBytes,
   );
   return {
     ArbitraryCode: arbitraryCode,
     EncArbitraryCode: encrypted.toString('base64'),
   };
+}
+
+function isKeyMismatchError(status: number, msg: string): boolean {
+  if (status !== 401 && status !== 400) return false;
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('عدم تطابق') ||
+    msg.includes('کلید') ||
+    lower.includes('api') ||
+    lower.includes('arbitrary') ||
+    lower.includes('mismatch') ||
+    lower.includes('decrypt')
+  );
 }
 
 function friendlyNetworkError(err: unknown, baseUrl: string): string {
@@ -237,49 +282,69 @@ export async function loginSepidar(store: DatabaseStore): Promise<string> {
     throw new Error('نام کاربری و رمز عبور سپیدار ثبت نشده است.');
   }
 
-  const arbHeaders = buildArbitraryCodeHeaders(settings.publicKeyXml);
-  let res: { status: number; json: unknown; text: string };
-  try {
-    res = await fetchJsonWithTimeout(`${baseUrl}/api/users/login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        GenerationVersion: settings.generationVersion || '110',
-        IntegrationID: String(settings.integrationId),
-        ...arbHeaders,
-      },
-      body: JSON.stringify({
-        UserName: settings.username.trim(),
-        PasswordHash: hashPasswordMd5(settings.password),
-      }),
-    });
-  } catch (err) {
-    const msg = friendlyNetworkError(err, baseUrl);
-    store.updateSepidarSettings({ ...settings, lastError: msg });
-    throw new Error(msg);
-  }
+  const preferredMode: SepidarEncMode = settings.encMode && ENC_MODE_ORDER.includes(settings.encMode)
+    ? settings.encMode
+    : 'raw_be';
+  const candidateModes: SepidarEncMode[] = [
+    preferredMode,
+    ...ENC_MODE_ORDER.filter((m) => m !== preferredMode),
+  ];
 
-  if (res.status < 200 || res.status >= 300 || !res.json || typeof res.json !== 'object') {
+  let lastMsg = '';
+  for (const mode of candidateModes) {
+    const arbHeaders = buildArbitraryCodeHeaders(settings.publicKeyXml, mode);
+    let res: { status: number; json: unknown; text: string };
+    try {
+      res = await fetchJsonWithTimeout(`${baseUrl}/api/users/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          GenerationVersion: settings.generationVersion || '110',
+          IntegrationID: String(settings.integrationId),
+          ...arbHeaders,
+        },
+        body: JSON.stringify({
+          UserName: settings.username.trim(),
+          PasswordHash: hashPasswordMd5(settings.password),
+        }),
+      });
+    } catch (err) {
+      const msg = friendlyNetworkError(err, baseUrl);
+      store.updateSepidarSettings({ ...settings, lastError: msg });
+      throw new Error(msg);
+    }
+
+    if (res.status >= 200 && res.status < 300 && res.json && typeof res.json === 'object') {
+      const data = res.json as Record<string, unknown>;
+      const token = String(data.Token ?? data.token ?? data.accessToken ?? '').trim();
+      if (!token) {
+        const msg = 'ورود به سپیدار پاسخ داد اما توکن احراز هویت دریافت نشد.';
+        store.updateSepidarSettings({ ...settings, lastError: msg });
+        throw new Error(msg);
+      }
+
+      store.updateSepidarSettings({
+        ...settings,
+        token,
+        tokenObtainedAt: new Date().toISOString(),
+        lastError: null,
+        encMode: mode,
+      });
+      console.log(`[SEPIDAR] Login succeeded using encMode=${mode}`);
+      return token;
+    }
+
     const msg = extractApiErrorMessage(res.json, res.text, res.status);
-    store.updateSepidarSettings({ ...settings, lastError: msg });
-    throw new Error(msg);
+    lastMsg = msg;
+    if (!isKeyMismatchError(res.status, msg)) {
+      store.updateSepidarSettings({ ...settings, lastError: msg });
+      throw new Error(`ورود به سپیدار ناموفق بود: ${msg}`);
+    }
   }
 
-  const data = res.json as Record<string, unknown>;
-  const token = String(data.Token ?? data.token ?? data.accessToken ?? '').trim();
-  if (!token) {
-    const msg = 'ورود به سپیدار پاسخ داد اما توکن احراز هویت دریافت نشد.';
-    store.updateSepidarSettings({ ...settings, lastError: msg });
-    throw new Error(msg);
-  }
-
-  store.updateSepidarSettings({
-    ...settings,
-    token,
-    tokenObtainedAt: new Date().toISOString(),
-    lastError: null,
-  });
-  return token;
+  const finalMsg = `عدم تطابق کلید در ورود به سپیدار (${lastMsg}). لطفاً دوباره دکمه «ثبت دستگاه (Register)» را بزنید و عدد نسخه API (GenerationVersion مثل 110 یا 111) را بررسی کنید.`;
+  store.updateSepidarSettings({ ...settings, lastError: finalMsg });
+  throw new Error(finalMsg);
 }
 
 async function authenticatedGet(
@@ -300,7 +365,11 @@ async function authenticatedGet(
   }
 
   const token = settings.token || (await loginSepidar(store));
-  const arbHeaders = buildArbitraryCodeHeaders(settings.publicKeyXml);
+  const activeSettings = store.getSepidarSettings();
+  const arbHeaders = buildArbitraryCodeHeaders(
+    activeSettings.publicKeyXml,
+    activeSettings.encMode || 'raw_be',
+  );
 
   let res: { status: number; json: unknown; text: string };
   try {

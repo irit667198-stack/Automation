@@ -37,6 +37,7 @@ import type {
 import {
   DEFAULT_SEPIDAR_SETTINGS,
   type SepidarAmountUnit,
+  type SepidarEncMode,
   type SepidarSettings,
 } from '../shared/sepidar.ts';
 import { hashPassword } from './auth.ts';
@@ -552,7 +553,8 @@ function createSqliteStore(db: any): DatabaseStore {
       registered_at TEXT,
       last_sync_at TEXT,
       last_error TEXT,
-      amount_unit TEXT NOT NULL DEFAULT 'RIAL'
+      amount_unit TEXT NOT NULL DEFAULT 'RIAL',
+      enc_mode TEXT NOT NULL DEFAULT 'raw_be'
     );
 
     CREATE TABLE IF NOT EXISTS backup_history (
@@ -765,6 +767,11 @@ function createSqliteStore(db: any): DatabaseStore {
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslMessage,
       DEFAULT_DOMAIN_SSL_SETTINGS.lastSslUpdatedAt,
     );
+  }
+
+  const sepidarCols = db.prepare('PRAGMA table_info(sepidar_settings)').all() as { name: string }[];
+  if (!sepidarCols.some((c) => c.name === 'enc_mode')) {
+    db.exec(`ALTER TABLE sepidar_settings ADD COLUMN enc_mode TEXT NOT NULL DEFAULT 'raw_be'`);
   }
 
   const sepidarSettingsRow = db.prepare('SELECT id FROM sepidar_settings WHERE id = 1').get();
@@ -1182,6 +1189,7 @@ function createSqliteStore(db: any): DatabaseStore {
         lastSyncAt: r.last_sync_at || null,
         lastError: r.last_error || null,
         amountUnit: (r.amount_unit === 'TOMAN' ? 'TOMAN' : 'RIAL') as SepidarAmountUnit,
+        encMode: (r.enc_mode || 'raw_be') as SepidarEncMode,
       };
     },
     updateSepidarSettings(settings) {
@@ -1200,7 +1208,8 @@ function createSqliteStore(db: any): DatabaseStore {
           registered_at = ?,
           last_sync_at = ?,
           last_error = ?,
-          amount_unit = ?
+          amount_unit = ?,
+          enc_mode = ?
          WHERE id = 1`,
       ).run(
         settings.enabled ? 1 : 0,
@@ -1217,6 +1226,7 @@ function createSqliteStore(db: any): DatabaseStore {
         settings.lastSyncAt,
         settings.lastError,
         settings.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL',
+        settings.encMode || 'raw_be',
       );
       return this.getSepidarSettings();
     },
