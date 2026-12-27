@@ -616,14 +616,14 @@ export const SepidarIntegrationView: React.FC<SepidarIntegrationViewProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                سریال ۸ رقمی دستگاه {settings?.hasSerial && `(فعلی: ${settings.serialMasked})`}
+                سریال ۸ کاراکتری دستگاه {settings?.hasSerial && `(فعلی: ${settings.serialMasked})`}
               </label>
               <input
                 type="text"
                 value={serial}
                 onChange={(e) => setSerial(e.target.value)}
                 dir="ltr"
-                placeholder={settings?.hasSerial ? '••••••••' : '10245678'}
+                placeholder={settings?.hasSerial ? '••••••••' : '1024A5B8'}
                 className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>

@@ -190,7 +190,7 @@ export function parseSepidarSerial(raw: string): {
   aesKeyUtf8: string;
 } | null {
   const serial = (raw || '').trim();
-  if (!/^\d{8}$/.test(serial)) {
+  if (!/^\d{4}[A-Za-z0-9]{4}$/.test(serial)) {
     return null;
   }
   const integrationId = Number(serial.slice(0, 4));

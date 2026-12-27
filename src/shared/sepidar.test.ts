@@ -24,16 +24,23 @@ test('normalizeSepidarBaseUrl allows LAN HTTP URLs and blocks metadata or non-ht
   assert.equal(normalizeSepidarBaseUrl('not-a-url'), null);
 });
 
-test('parseSepidarSerial validates 8-digit serial and builds 16-byte AES key and IntegrationID', () => {
+test('parseSepidarSerial validates 8-char serial (numeric prefix + alphanumeric suffix) and builds 16-byte AES key', () => {
   const parsed = parseSepidarSerial('10245678');
   assert.deepEqual(parsed, {
     serial: '10245678',
     integrationId: 1024,
     aesKeyUtf8: '1024567810245678',
   });
+  const alphaParsed = parseSepidarSerial('1024Ab9Z');
+  assert.deepEqual(alphaParsed, {
+    serial: '1024Ab9Z',
+    integrationId: 1024,
+    aesKeyUtf8: '1024Ab9Z1024Ab9Z',
+  });
   assert.equal(parseSepidarSerial('1234'), null);
   assert.equal(parseSepidarSerial('00001234'), null);
   assert.equal(parseSepidarSerial('abcd1234'), null);
+  assert.equal(parseSepidarSerial('1024AB-1'), null);
 });
 
 test('toPublicSepidarSettings masks sensitive credentials and tokens', () => {

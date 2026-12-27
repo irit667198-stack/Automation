@@ -57,7 +57,7 @@ export function buildRegisterDevicePayload(serialRaw: string): {
 } {
   const parsed = parseSepidarSerial(serialRaw);
   if (!parsed) {
-    throw new Error('سریال دستگاه سپیدار باید دقیقاً ۸ رقم معتبر باشد.');
+    throw new Error('سریال دستگاه سپیدار باید ۸ کاراکتر باشد (۴ کاراکتر اول عدد و بقیه عدد یا حرف انگلیسی).');
   }
   const aesKey = Buffer.from(parsed.aesKeyUtf8, 'utf8');
   const iv = crypto.randomBytes(16);
@@ -337,8 +337,17 @@ export async function loginSepidar(store: DatabaseStore): Promise<string> {
     const msg = extractApiErrorMessage(res.json, res.text, res.status);
     lastMsg = msg;
     if (!isKeyMismatchError(res.status, msg)) {
-      store.updateSepidarSettings({ ...settings, lastError: msg });
-      throw new Error(`ورود به سپیدار ناموفق بود: ${msg}`);
+      const cleanUser = settings.username.trim();
+      const cleanVersion = settings.generationVersion || '110';
+      console.warn(
+        `[SEPIDAR] Login rejected status=${res.status} integrationId=${settings.integrationId} username="${cleanUser}" genVersion=${cleanVersion} encMode=${mode} body=${res.text.slice(0, 300)}`,
+      );
+      const enrichedMsg =
+        res.status === 403 && msg.includes('انطباق')
+          ? `${msg} | ارسال‌شده به سپیدار ← شناسه دستگاه (IntegrationID): ${settings.integrationId}، نام کاربری: «${cleanUser}»، نسخه: ${cleanVersion}`
+          : msg;
+      store.updateSepidarSettings({ ...settings, lastError: enrichedMsg });
+      throw new Error(`ورود به سپیدار ناموفق بود: ${enrichedMsg}`);
     }
   }
 

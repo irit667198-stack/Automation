@@ -1934,7 +1934,7 @@ async function startServer(): Promise<void> {
     if (rawSerial) {
       const parsedSerial = parseSepidarSerial(rawSerial);
       if (!parsedSerial) {
-        res.status(400).json({ error: 'سریال دستگاه سپیدار باید دقیقاً ۸ رقم عددی باشد.' });
+        res.status(400).json({ error: 'سریال دستگاه سپیدار باید ۸ کاراکتر باشد (۴ کاراکتر اول عدد و بقیه عدد یا حرف انگلیسی).' });
         return;
       }
       if (parsedSerial.serial !== current.serial) {
@@ -1943,7 +1943,7 @@ async function startServer(): Promise<void> {
       serial = parsedSerial.serial;
       integrationId = parsedSerial.integrationId;
     } else if (enabled && !serial) {
-      res.status(400).json({ error: 'برای فعال‌سازی اتصال سپیدار، وارد کردن سریال ۸ رقمی دستگاه الزامی است.' });
+      res.status(400).json({ error: 'برای فعال‌سازی اتصال سپیدار، وارد کردن سریال ۸ کاراکتری دستگاه الزامی است.' });
       return;
     }
 
