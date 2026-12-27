@@ -490,3 +490,32 @@ export function formatSepidarOrderItemsSummary(items: SepidarOrderLineItem[]): s
     .join('\n');
 }
 
+export function normalizeEnglishDigits(raw: string): string {
+  return String(raw || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+export function parseAmountInput(raw: string | number): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  }
+  const digitsOnly = normalizeEnglishDigits(raw).replace(/[^\d]/g, '');
+  if (!digitsOnly) return 0;
+  const n = Number(digitsOnly);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
+}
+
+export function formatThousandsInput(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined || raw === '') return '';
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return '';
+    return Math.round(raw).toLocaleString('en-US');
+  }
+  const digitsOnly = normalizeEnglishDigits(raw).replace(/[^\d]/g, '');
+  if (!digitsOnly) return '';
+  const stripped = digitsOnly.replace(/^0+(?=\d)/, '');
+  return stripped.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+

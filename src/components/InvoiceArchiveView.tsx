@@ -467,15 +467,17 @@ export const InvoiceArchiveView: React.FC<InvoiceArchiveViewProps> = ({
 
                       <td className="py-3 px-3 whitespace-nowrap text-left">
                         <div className="inline-flex items-center gap-1.5 flex-nowrap justify-end">
-                          <button
-                            type="button"
-                            onClick={() => setPdfModal({ url: o.proformaPdfUrl, title: `پیش‌فاکتور ${o.orderCode}` })}
-                            title="مشاهده پیش‌فاکتور"
-                            aria-label={`پیش‌فاکتور ${o.orderCode}`}
-                            className="p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                          >
-                            <FileText className="w-3.5 h-3.5" />
-                          </button>
+                          {o.proformaPdfUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPdfModal({ url: o.proformaPdfUrl, title: `پیش‌فاکتور ${o.orderCode}` })}
+                              title="مشاهده پیش‌فاکتور"
+                              aria-label={`پیش‌فاکتور ${o.orderCode}`}
+                              className="p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                            </button>
+                          )}
 
                           {o.finalInvoicePdfUrl && (
                             <button

@@ -9,6 +9,9 @@ import {
   normalizeSepidarQuotations,
   parseSepidarSerial,
   formatSepidarOrderItemsSummary,
+  formatThousandsInput,
+  normalizeEnglishDigits,
+  parseAmountInput,
   sumSepidarOrderLineItems,
   toPublicSepidarSettings,
   toTomanFromSepidarAmount,
@@ -130,4 +133,16 @@ test('toTomanFromSepidarAmount, sumSepidarOrderLineItems, and formatSepidarOrder
   assert.match(summary, /1\. کابل شبکه \(کد 101\) × 2 — فی: 150,000 تومان — جمع: 300,000 تومان/);
   assert.match(summary, /2\. سوکت RJ45 × 5 — فی: 10,000 تومان — جمع: 50,000 تومان/);
 });
+
+test('normalizeEnglishDigits, parseAmountInput, and formatThousandsInput format prices cleanly', () => {
+  assert.equal(normalizeEnglishDigits('۱٬۲۵۰٬۰۰۰'), '1٬250٬000');
+  assert.equal(parseAmountInput('۱۵,۰۰۰,۰۰۰'), 15_000_000);
+  assert.equal(parseAmountInput('1,234,567'), 1_234_567);
+  assert.equal(parseAmountInput(''), 0);
+  assert.equal(formatThousandsInput(15_000_000), '15,000,000');
+  assert.equal(formatThousandsInput('۱۵۰۰۰۰۰'), '1,500,000');
+  assert.equal(formatThousandsInput('000500'), '500');
+  assert.equal(formatThousandsInput(''), '');
+});
+
 

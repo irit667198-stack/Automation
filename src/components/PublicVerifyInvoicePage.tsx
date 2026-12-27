@@ -12,10 +12,12 @@ import {
   formatJalaliDateTime,
   formatToman,
   STATUS_LABELS_FA,
+  type OrderLineItem,
   type OrderStatus,
   type SystemSettings,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { OrderLineItemsTable } from './SepidarLookupFields';
 
 interface PublicInvoiceData {
   orderCode: string;
@@ -23,6 +25,7 @@ interface PublicInvoiceData {
   customerName: string;
   customerMobile: string;
   description: string;
+  lineItems?: OrderLineItem[];
   totalAmount: number;
   paymentType: 'CASH' | 'CHECK' | null;
   paymentNotes: string | null;
@@ -256,10 +259,20 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
                 {formatToman(invoice.totalAmount)} تومان
               </div>
             </div>
-            <div className="sm:col-span-2">
-              <div className="text-xs text-slate-500">شرح فاکتور</div>
-              <p className="text-slate-700 mt-0.5 leading-relaxed">{invoice.description}</p>
-            </div>
+            {invoice.lineItems && invoice.lineItems.length > 0 && (
+              <div className="sm:col-span-2">
+                <div className="text-xs text-slate-500 mb-1.5">اقلام فاکتور</div>
+                <OrderLineItemsTable items={invoice.lineItems} totalAmount={invoice.totalAmount} />
+              </div>
+            )}
+            {invoice.description && (
+              <div className="sm:col-span-2">
+                <div className="text-xs text-slate-500">
+                  {invoice.lineItems && invoice.lineItems.length > 0 ? 'توضیحات تکمیلی' : 'شرح فاکتور'}
+                </div>
+                <p className="text-slate-700 mt-0.5 leading-relaxed whitespace-pre-line">{invoice.description}</p>
+              </div>
+            )}
             {invoice.paymentType && (
               <div className="sm:col-span-2">
                 <div className="text-xs text-slate-500">شرایط پرداخت</div>
@@ -273,6 +286,7 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
         </div>
 
         {/* Final Invoice PDF Viewer & Download */}
+        {invoice.pdfUrl && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
@@ -311,6 +325,7 @@ export const PublicVerifyInvoicePage: React.FC<PublicVerifyInvoicePageProps> = (
             </object>
           </div>
         </div>
+        )}
 
         {/* Signature Section */}
         {alreadySigned || signedSuccess ? (

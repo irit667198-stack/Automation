@@ -490,7 +490,10 @@ export async function getSepidarItems(store: DatabaseStore, forceRefresh = false
 async function authenticatedGetWithFallback(
   store: DatabaseStore,
   endpointPaths: string[],
+  resourceLabel: string,
 ): Promise<unknown> {
+  const settings = store.getSepidarSettings();
+  const baseUrl = settings.baseUrl.replace(/\/+$/, '');
   let lastErr: Error | null = null;
   for (const path of endpointPaths) {
     try {
@@ -500,9 +503,16 @@ async function authenticatedGetWithFallback(
       lastErr = e;
       const isNotFound = e.message.includes('404') || e.message.includes('پیدا نشد') || e.message.includes('یافت نشد');
       if (!isNotFound) throw e;
+      console.warn(`[SEPIDAR] 404 on ${resourceLabel} path=${path} message=${e.message}`);
     }
   }
-  throw lastErr || new Error('مسیر وب‌سرویس سپیدار یافت نشد.');
+  const lastMsg = lastErr?.message || '';
+  if (lastMsg.includes('404') || lastMsg.includes('پیدا نشد') || lastMsg.includes('یافت نشد')) {
+    throw new Error(
+      `مسیر دریافت ${resourceLabel} در این نسخه یا لایسنس سپیدار فعال نیست (کد 404). برای بررسی مسیرهای فعال می‌توانید آدرس ${baseUrl}/swagger را روی سرور سپیدار باز کنید.`,
+    );
+  }
+  throw lastErr || new Error(`مسیر دریافت ${resourceLabel} در سپیدار یافت نشد.`);
 }
 
 export async function getSepidarQuotations(store: DatabaseStore, forceRefresh = false): Promise<SepidarQuotation[]> {
@@ -512,11 +522,18 @@ export async function getSepidarQuotations(store: DatabaseStore, forceRefresh = 
     if (cached) return cached;
   }
   const [raw, customers] = await Promise.all([
-    authenticatedGetWithFallback(store, [
-      '/api/Quotations',
-      '/api/Quotations/Paginated/?limit=100&offset=0',
-      '/api/quotations/Paginated/?limit=100&offset=0',
-    ]),
+    authenticatedGetWithFallback(
+      store,
+      [
+        '/api/Quotations',
+        '/api/Quotations/',
+        '/api/quotations',
+        '/api/Quotations/Paginated?limit=100&offset=0',
+        '/api/Quotations/Paginated/?limit=100&offset=0',
+        '/api/quotations/Paginated/?limit=100&offset=0',
+      ],
+      'پیش‌فاکتورها',
+    ),
     getSepidarCustomers(store, forceRefresh).catch(() => [] as SepidarCustomer[]),
   ]);
   const customerMap = new Map(customers.map((c) => [c.id, c.title]));
@@ -532,11 +549,18 @@ export async function getSepidarInvoices(store: DatabaseStore, forceRefresh = fa
     if (cached) return cached;
   }
   const [raw, customers] = await Promise.all([
-    authenticatedGetWithFallback(store, [
-      '/api/invoices/Paginated/?limit=100&offset=0',
-      '/api/Invoices/Paginated/?limit=100&offset=0',
-      '/api/Invoices',
-    ]),
+    authenticatedGetWithFallback(
+      store,
+      [
+        '/api/invoices/Paginated/?limit=100&offset=0',
+        '/api/invoices/Paginated?limit=100&offset=0',
+        '/api/Invoices/Paginated/?limit=100&offset=0',
+        '/api/Invoices/Paginated?limit=100&offset=0',
+        '/api/invoices',
+        '/api/Invoices',
+      ],
+      'فاکتورهای فروش',
+    ),
     getSepidarCustomers(store, forceRefresh).catch(() => [] as SepidarCustomer[]),
   ]);
   const customerMap = new Map(customers.map((c) => [c.id, c.title]));

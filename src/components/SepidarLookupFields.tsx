@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Package, Plus, Search, Trash2 } from 'lucide-react';
-import { toPersianDigits } from '../shared/workflow';
-import type { SepidarAmountUnit, SepidarOrderLineItem } from '../shared/sepidar';
+import { toPersianDigits, type OrderLineItem } from '../shared/workflow';
+import {
+  formatThousandsInput,
+  parseAmountInput,
+  type SepidarAmountUnit,
+  type SepidarOrderLineItem,
+} from '../shared/sepidar';
 import { apiRequest } from '../utils/api';
 
 export interface SepidarCustomerOption {
@@ -163,6 +168,7 @@ export const SepidarCustomerInput: React.FC<SepidarCustomerInputProps> = ({
 
 interface SepidarItemPickerProps {
   token: string;
+  sepidarAvailable: boolean;
   amountUnit: SepidarAmountUnit;
   selectedItems: SepidarOrderLineItem[];
   onChangeItems: (nextItems: SepidarOrderLineItem[]) => void;
@@ -170,6 +176,7 @@ interface SepidarItemPickerProps {
 
 export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
   token,
+  sepidarAvailable,
   amountUnit,
   selectedItems,
   onChangeItems,
@@ -180,6 +187,7 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
   const [options, setOptions] = useState<SepidarItemOption[]>([]);
   const [errorText, setErrorText] = useState('');
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const manualIdRef = useRef(-1);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -192,7 +200,7 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!sepidarAvailable || !open) return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       setLoading(true);
@@ -218,15 +226,16 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, query, token]);
+  }, [sepidarAvailable, open, query, token]);
 
-  function addItem(item: SepidarItemOption) {
+  function addItemFromSepidar(item: SepidarItemOption) {
     const existingIdx = selectedItems.findIndex((it) => it.itemId === item.id);
     if (existingIdx >= 0) {
-      const next = selectedItems.map((it, idx) =>
-        idx === existingIdx ? { ...it, quantity: it.quantity + 1 } : it,
+      onChangeItems(
+        selectedItems.map((it, idx) =>
+          idx === existingIdx ? { ...it, quantity: it.quantity + 1 } : it,
+        ),
       );
-      onChangeItems(next);
     } else {
       onChangeItems([
         ...selectedItems,
@@ -245,7 +254,27 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
     setOpen(false);
   }
 
-  function updateItem(itemId: number, patch: Partial<Pick<SepidarOrderLineItem, 'quantity' | 'unitPriceToman'>>) {
+  function addManualRow() {
+    const id = manualIdRef.current;
+    manualIdRef.current -= 1;
+    onChangeItems([
+      ...selectedItems,
+      {
+        itemId: id,
+        code: '',
+        title: '',
+        quantity: 1,
+        unitPriceToman: 0,
+        sepidarPriceRaw: null,
+        inventory: 0,
+      },
+    ]);
+  }
+
+  function updateItem(
+    itemId: number,
+    patch: Partial<Pick<SepidarOrderLineItem, 'title' | 'quantity' | 'unitPriceToman'>>,
+  ) {
     onChangeItems(
       selectedItems.map((it) => (it.itemId === itemId ? { ...it, ...patch } : it)),
     );
@@ -255,143 +284,167 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
     onChangeItems(selectedItems.filter((it) => it.itemId !== itemId));
   }
 
+  const grandTotal = selectedItems.reduce(
+    (sum, it) => sum + Math.round(Math.max(0, it.quantity) * Math.max(0, it.unitPriceToman)),
+    0,
+  );
+
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
           <Package className="w-4 h-4 text-blue-700" />
-          <span>انتخاب کالا و قیمت از سپیدار</span>
+          <span>اقلام پیش‌فاکتور (مشابه جدول فاکتور)</span>
         </div>
-        <span className="text-[11px] text-slate-500">
-          {amountUnit === 'RIAL' ? 'قیمت‌های ریالی سپیدار خودکار به تومان تبدیل می‌شوند' : 'واحد قیمت: تومان'}
-        </span>
+        <button
+          type="button"
+          onClick={addManualRow}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          افزودن ردیف دستی
+        </button>
       </div>
 
-      <div ref={wrapperRef} className="relative">
-        <div className="relative">
-          <input
-            type="text"
-            value={query}
-            onFocus={() => setOpen(true)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setOpen(false);
-            }}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setOpen(true);
-            }}
-            placeholder="نام، کد یا بارکد کالا را در سپیدار جستجو کنید..."
-            className="w-full pr-3 pl-9 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
-            {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" /> : <Search className="w-3.5 h-3.5" />}
-          </span>
-        </div>
-
-        {open && (
-          <div className="absolute z-30 mt-1 w-full bg-white border border-slate-200 rounded-lg shadow-lg max-h-56 overflow-y-auto">
-            {errorText ? (
-              <div className="p-3 text-xs text-red-600">{errorText}</div>
-            ) : loading && options.length === 0 ? (
-              <div className="p-3 text-xs text-slate-500">در حال دریافت کالاها و قیمت از سپیدار...</div>
-            ) : options.length === 0 ? (
-              <div className="p-3 text-xs text-slate-500">کالایی با این عبارت در سپیدار یافت نشد.</div>
-            ) : (
-              <ul className="divide-y divide-slate-100">
-                {options.map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      onClick={() => addItem(item)}
-                      className="w-full px-3 py-2 text-right hover:bg-blue-50 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-slate-900 truncate">{item.title}</div>
-                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
-                          {item.code && <span className="font-mono">کد: {item.code}</span>}
-                          <span>موجودی: {toPersianDigits(item.totalInventory)}</span>
-                          {item.priceToman !== null ? (
-                            <span className="text-emerald-700 font-medium tabular-nums">
-                              {toPersianDigits(item.priceToman.toLocaleString('en-US'))} تومان
-                              {amountUnit === 'RIAL' && item.price !== null && (
-                                <span className="text-slate-400 font-normal">
-                                  {' '}({toPersianDigits(item.price.toLocaleString('en-US'))} ریال)
-                                </span>
-                              )}
-                            </span>
-                          ) : (
-                            <span className="text-amber-700">بدون قیمت در سپیدار</span>
-                          )}
-                        </div>
-                      </div>
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 shrink-0">
-                        <Plus className="w-3.5 h-3.5" />
-                        افزودن
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+      {sepidarAvailable && (
+        <div ref={wrapperRef} className="relative">
+          <div className="relative">
+            <input
+              type="text"
+              value={query}
+              onFocus={() => setOpen(true)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setOpen(false);
+              }}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setOpen(true);
+              }}
+              placeholder="نام، کد یا بارکد کالا را برای وارد کردن از سپیدار جستجو کنید..."
+              className="w-full pr-3 pl-9 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
+              {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" /> : <Search className="w-3.5 h-3.5" />}
+            </span>
           </div>
-        )}
-      </div>
+
+          {open && (
+            <div className="absolute z-30 mt-1 w-full bg-white border border-slate-200 rounded-lg shadow-lg max-h-56 overflow-y-auto">
+              {errorText ? (
+                <div className="p-3 text-xs text-red-600">{errorText}</div>
+              ) : loading && options.length === 0 ? (
+                <div className="p-3 text-xs text-slate-500">در حال دریافت کالاها و قیمت از سپیدار...</div>
+              ) : options.length === 0 ? (
+                <div className="p-3 text-xs text-slate-500">کالایی با این عبارت در سپیدار یافت نشد.</div>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {options.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => addItemFromSepidar(item)}
+                        className="w-full px-3 py-2 text-right hover:bg-blue-50 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-900 truncate">{item.title}</div>
+                          <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
+                            {item.code && <span className="font-mono">کد: {item.code}</span>}
+                            <span>موجودی: {toPersianDigits(item.totalInventory)}</span>
+                            {item.priceToman !== null ? (
+                              <span className="text-emerald-700 font-medium tabular-nums">
+                                {formatThousandsInput(item.priceToman)} تومان
+                                {amountUnit === 'RIAL' && item.price !== null && (
+                                  <span className="text-slate-400 font-normal">
+                                    {' '}({formatThousandsInput(item.price)} ریال)
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="text-amber-700">بدون قیمت در سپیدار</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 shrink-0">
+                          <Plus className="w-3.5 h-3.5" />
+                          افزودن
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {selectedItems.length > 0 && (
-        <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+        <div className="overflow-x-auto bg-white border border-slate-300 rounded-lg">
           <table className="w-full text-right text-xs border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th className="py-2 px-2.5 font-medium">کالا</th>
-                <th className="py-2 px-2 font-medium w-20">تعداد</th>
-                <th className="py-2 px-2 font-medium w-32">فی (تومان)</th>
-                <th className="py-2 px-2 font-medium w-28">جمع</th>
-                <th className="py-2 px-1.5 w-8" />
+              <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
+                <th className="py-2 px-2 font-semibold border-l border-slate-200 w-10 text-center">ردیف</th>
+                <th className="py-2 px-2.5 font-semibold border-l border-slate-200">نام کالا</th>
+                <th className="py-2 px-2 font-semibold border-l border-slate-200 w-20 text-center">تعداد</th>
+                <th className="py-2 px-2 font-semibold border-l border-slate-200 w-36 text-center">قیمت واحد (تومان)</th>
+                <th className="py-2 px-2 font-semibold border-l border-slate-200 w-32 text-center">جمع (تومان)</th>
+                <th className="py-2 px-1.5 w-9" />
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {selectedItems.map((it) => {
+            <tbody>
+              {selectedItems.map((it, idx) => {
                 const lineTotal = Math.round(Math.max(0, it.quantity) * Math.max(0, it.unitPriceToman));
                 return (
-                  <tr key={it.itemId}>
-                    <td className="py-2 px-2.5">
-                      <div className="font-medium text-slate-900">{it.title}</div>
-                      {it.code && <div className="text-[11px] font-mono text-slate-400">کد {it.code}</div>}
+                  <tr key={it.itemId} className="border-b border-slate-200 last:border-b-0">
+                    <td className="py-2 px-2 text-center font-mono text-slate-500 border-l border-slate-200">
+                      {toPersianDigits(idx + 1)}
                     </td>
-                    <td className="py-2 px-2">
+                    <td className="py-1.5 px-2 border-l border-slate-200">
+                      <input
+                        type="text"
+                        aria-label={`نام کالا ردیف ${idx + 1}`}
+                        value={it.title}
+                        onChange={(e) => updateItem(it.itemId, { title: e.target.value })}
+                        placeholder="نام کالا..."
+                        className="w-full min-w-[140px] px-2 py-1 text-xs border border-slate-200 rounded bg-slate-50/60 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      {it.code && <div className="text-[10px] font-mono text-slate-400 mt-0.5 pr-1">کد {it.code}</div>}
+                    </td>
+                    <td className="py-1.5 px-2 border-l border-slate-200 text-center">
                       <input
                         type="number"
                         min={1}
-                        aria-label={`تعداد ${it.title}`}
+                        aria-label={`تعداد ${it.title || idx + 1}`}
                         value={it.quantity}
                         onChange={(e) => {
                           const nextQty = Math.max(1, Number(e.target.value) || 1);
                           updateItem(it.itemId, { quantity: nextQty });
                         }}
-                        className="w-16 px-2 py-1 text-xs border border-slate-300 rounded tabular-nums text-center"
+                        className="w-16 px-2 py-1 text-xs border border-slate-200 rounded tabular-nums text-center bg-slate-50/60 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </td>
-                    <td className="py-2 px-2">
+                    <td className="py-1.5 px-2 border-l border-slate-200">
                       <input
-                        type="number"
-                        min={0}
-                        aria-label={`قیمت واحد ${it.title}`}
-                        value={it.unitPriceToman}
+                        type="text"
+                        inputMode="numeric"
+                        dir="ltr"
+                        aria-label={`قیمت واحد ${it.title || idx + 1}`}
+                        value={it.unitPriceToman > 0 ? formatThousandsInput(it.unitPriceToman) : ''}
                         onChange={(e) => {
-                          const nextPrice = Math.max(0, Number(e.target.value) || 0);
-                          updateItem(it.itemId, { unitPriceToman: nextPrice });
+                          updateItem(it.itemId, { unitPriceToman: parseAmountInput(e.target.value) });
                         }}
-                        className="w-28 px-2 py-1 text-xs border border-slate-300 rounded tabular-nums"
+                        placeholder="0"
+                        className="w-full px-2 py-1 text-xs font-mono border border-slate-200 rounded tabular-nums text-left bg-slate-50/60 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </td>
-                    <td className="py-2 px-2 font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                      {toPersianDigits(lineTotal.toLocaleString('en-US'))}
+                    <td className="py-2 px-2 border-l border-slate-200 font-semibold text-slate-900 tabular-nums text-left font-mono whitespace-nowrap" dir="ltr">
+                      {formatThousandsInput(lineTotal) || '0'}
                     </td>
-                    <td className="py-2 px-1.5 text-center">
+                    <td className="py-1.5 px-1.5 text-center">
                       <button
                         type="button"
                         onClick={() => removeItem(it.itemId)}
-                        aria-label={`حذف ${it.title}`}
+                        aria-label={`حذف ${it.title || idx + 1}`}
                         className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -401,9 +454,85 @@ export const SepidarItemPicker: React.FC<SepidarItemPickerProps> = ({
                 );
               })}
             </tbody>
+            <tfoot>
+              <tr className="bg-slate-50 border-t border-slate-300">
+                <td colSpan={4} className="py-2 px-3 font-bold text-slate-800 border-l border-slate-200">
+                  جمع کل اقلام (تومان)
+                </td>
+                <td className="py-2 px-2 font-bold text-blue-800 tabular-nums text-left font-mono whitespace-nowrap border-l border-slate-200" dir="ltr">
+                  {formatThousandsInput(grandTotal) || '0'}
+                </td>
+                <td />
+              </tr>
+            </tfoot>
           </table>
         </div>
       )}
+    </div>
+  );
+};
+
+interface OrderLineItemsTableProps {
+  items: OrderLineItem[];
+  totalAmount?: number;
+}
+
+export const OrderLineItemsTable: React.FC<OrderLineItemsTableProps> = ({ items, totalAmount }) => {
+  if (!items || items.length === 0) return null;
+  const computedTotal = items.reduce(
+    (sum, it) => sum + Math.round(Math.max(0, it.quantity) * Math.max(0, it.unitPrice)),
+    0,
+  );
+  const displayTotal = typeof totalAmount === 'number' && totalAmount > 0 ? totalAmount : computedTotal;
+
+  return (
+    <div className="overflow-x-auto border border-slate-300 rounded-lg bg-white">
+      <table className="w-full text-right text-xs border-collapse">
+        <thead>
+          <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
+            <th className="py-2 px-2 font-semibold border-l border-slate-200 w-10 text-center">ردیف</th>
+            <th className="py-2 px-3 font-semibold border-l border-slate-200">نام کالا</th>
+            <th className="py-2 px-2 font-semibold border-l border-slate-200 w-16 text-center">تعداد</th>
+            <th className="py-2 px-3 font-semibold border-l border-slate-200 w-32 text-left">قیمت واحد (تومان)</th>
+            <th className="py-2 px-3 font-semibold w-32 text-left">جمع (تومان)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((it, idx) => {
+            const lineTotal = Math.round(Math.max(0, it.quantity) * Math.max(0, it.unitPrice));
+            return (
+              <tr key={`${it.title}-${idx}`} className="border-b border-slate-200 last:border-b-0">
+                <td className="py-2 px-2 text-center font-mono text-slate-500 border-l border-slate-200">
+                  {toPersianDigits(idx + 1)}
+                </td>
+                <td className="py-2 px-3 font-medium text-slate-900 border-l border-slate-200">
+                  {it.title}
+                  {it.code && <span className="text-[10px] font-mono text-slate-400 mr-1.5">(کد {it.code})</span>}
+                </td>
+                <td className="py-2 px-2 text-center font-mono tabular-nums text-slate-800 border-l border-slate-200">
+                  {toPersianDigits(it.quantity)}
+                </td>
+                <td className="py-2 px-3 text-left font-mono tabular-nums text-slate-700 border-l border-slate-200" dir="ltr">
+                  {formatThousandsInput(it.unitPrice) || '0'}
+                </td>
+                <td className="py-2 px-3 text-left font-mono font-semibold tabular-nums text-slate-900" dir="ltr">
+                  {formatThousandsInput(lineTotal) || '0'}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+        <tfoot>
+          <tr className="bg-slate-50 border-t border-slate-300">
+            <td colSpan={4} className="py-2 px-3 font-bold text-slate-800 border-l border-slate-200">
+              مبلغ کل (تومان)
+            </td>
+            <td className="py-2 px-3 text-left font-mono font-bold tabular-nums text-blue-800" dir="ltr">
+              {formatThousandsInput(displayTotal) || '0'}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
     </div>
   );
 };

@@ -13,7 +13,8 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import {
-  formatSepidarOrderItemsSummary,
+  formatThousandsInput,
+  parseAmountInput,
   sumSepidarOrderLineItems,
   type SepidarAmountUnit,
   type SepidarOrderLineItem,
@@ -130,12 +131,11 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
 
   function handleSepidarItemsChanged(nextItems: SepidarOrderLineItem[]) {
     setSelectedSepidarItems(nextItems);
-    if (nextItems.length > 0) {
-      const nextTotal = sumSepidarOrderLineItems(nextItems);
-      if (nextTotal > 0) {
-        setTotalAmount(String(nextTotal));
-      }
-      setDescription(formatSepidarOrderItemsSummary(nextItems));
+    const nextTotal = sumSepidarOrderLineItems(nextItems);
+    if (nextTotal > 0) {
+      setTotalAmount(formatThousandsInput(nextTotal));
+    } else if (nextItems.length === 0) {
+      setTotalAmount('');
     }
   }
 
@@ -179,8 +179,22 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
     setCreateError('');
-    if (!proformaPdf) {
-      setCreateError('انتخاب فایل PDF پیش‌فاکتور الزامی است.');
+    const numericTotal = parseAmountInput(totalAmount);
+    if (numericTotal <= 0) {
+      setCreateError('لطفاً مبلغ کل معتبر وارد کنید.');
+      return;
+    }
+    const cleanedItems = selectedSepidarItems
+      .filter((it) => it.title.trim() && it.quantity > 0)
+      .map((it) => ({
+        title: it.title.trim(),
+        code: it.code || undefined,
+        quantity: it.quantity,
+        unitPrice: Math.max(0, Math.round(it.unitPriceToman)),
+        sepidarItemId: it.itemId > 0 ? it.itemId : null,
+      }));
+    if (cleanedItems.length === 0 && !description.trim()) {
+      setCreateError('حداقل یک ردیف کالا اضافه کنید یا توضیحات سفارش را وارد نمایید.');
       return;
     }
     setCreateBusy(true);
@@ -189,8 +203,13 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
       fd.append('customerName', customerName.trim());
       fd.append('customerMobile', customerMobile.trim());
       fd.append('description', description.trim());
-      fd.append('totalAmount', totalAmount.trim());
-      fd.append('proformaPdf', proformaPdf);
+      fd.append('totalAmount', String(numericTotal));
+      if (cleanedItems.length > 0) {
+        fd.append('lineItems', JSON.stringify(cleanedItems));
+      }
+      if (proformaPdf) {
+        fd.append('proformaPdf', proformaPdf);
+      }
 
       const res = await apiRequest<{ order: Order }>('/api/orders', {
         method: 'POST',
@@ -455,51 +474,50 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
                   </label>
                   <input
                     id="new-total-amount"
-                    type="number"
-                    min="1"
+                    type="text"
+                    inputMode="numeric"
+                    dir="ltr"
                     required
                     value={totalAmount}
-                    onChange={(e) => setTotalAmount(e.target.value)}
-                    placeholder="50000000"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    onChange={(e) => setTotalAmount(formatThousandsInput(e.target.value))}
+                    placeholder="50,000,000"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left tabular-nums"
                   />
                 </div>
               </div>
 
-              {sepidarLookup.available && (
-                <SepidarItemPicker
-                  token={token}
-                  amountUnit={sepidarLookup.amountUnit}
-                  selectedItems={selectedSepidarItems}
-                  onChangeItems={handleSepidarItemsChanged}
-                />
-              )}
+              <SepidarItemPicker
+                token={token}
+                sepidarAvailable={sepidarLookup.available}
+                amountUnit={sepidarLookup.amountUnit}
+                selectedItems={selectedSepidarItems}
+                onChangeItems={handleSepidarItemsChanged}
+              />
 
               <div>
                 <label htmlFor="new-order-desc" className="block text-xs font-medium text-slate-700 mb-1">
-                  شرح اقلام و توضیحات سفارش
+                  {selectedSepidarItems.length > 0 ? 'توضیحات تکمیلی سفارش (اختیاری)' : 'شرح اقلام و توضیحات سفارش'}
                 </label>
                 <textarea
                   id="new-order-desc"
-                  rows={3}
-                  required
+                  rows={2}
+                  required={selectedSepidarItems.length === 0}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="جزئیات کالاها، تعداد و شرایط تحویل..."
+                  placeholder="شرایط تحویل، تخفیف یا یادداشت تکمیلی..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
 
               <div>
                 <label htmlFor="new-proforma-pdf" className="block text-xs font-medium text-slate-700 mb-1">
-                  فایل PDF پیش‌فاکتور
+                  فایل PDF پیش‌فاکتور <span className="text-slate-400 font-normal">(اختیاری)</span>
                 </label>
                 <div className="border border-dashed border-slate-300 rounded-lg p-3 bg-slate-50 flex items-center justify-between gap-2">
                   <input
                     id="new-proforma-pdf"
                     type="file"
                     accept="application/pdf"
-                    required
                     onChange={(e) => setProformaPdf(e.target.files?.[0] || null)}
                     className="text-xs text-slate-700 w-full"
                   />

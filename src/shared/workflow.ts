@@ -81,6 +81,14 @@ export interface OrderAuditLog {
   createdAt: string;
 }
 
+export interface OrderLineItem {
+  title: string;
+  code?: string;
+  quantity: number;
+  unitPrice: number;
+  sepidarItemId?: number | null;
+}
+
 export interface Order {
   id: number;
   orderCode: string;
@@ -88,6 +96,7 @@ export interface Order {
   customerName: string;
   customerMobile: string;
   description: string;
+  lineItems?: OrderLineItem[];
   totalAmount: number;
   proformaPdfUrl: string;
   finalInvoicePdfUrl: string | null;

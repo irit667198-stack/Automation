@@ -14,6 +14,7 @@ import {
   ROLE_LABELS_FA,
   VALID_USER_ROLES,
   type FulfillmentType,
+  type OrderLineItem,
   type PaymentType,
   type SmsProvider,
   type UserPermissions,
@@ -68,7 +69,9 @@ import {
   sendTestNotificationToUser,
 } from './src/server/notifications.ts';
 import {
+  formatSepidarOrderItemsSummary,
   normalizeSepidarBaseUrl,
+  parseAmountInput,
   parseSepidarSerial,
   toPublicSepidarSettings,
   toTomanFromSepidarAmount,
@@ -351,6 +354,7 @@ async function startServer(): Promise<void> {
         customerName: order.customerName,
         customerMobile: order.customerMobile,
         description: order.description,
+        lineItems: order.lineItems || [],
         totalAmount: order.totalAmount,
         paymentType: order.paymentType,
         paymentNotes: order.paymentNotes,
@@ -497,15 +501,59 @@ async function startServer(): Promise<void> {
     }
     const customerName = typeof req.body?.customerName === 'string' ? req.body.customerName.trim() : '';
     const customerMobile = typeof req.body?.customerMobile === 'string' ? req.body.customerMobile.trim() : '';
-    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-    const totalAmount = Number(req.body?.totalAmount);
+    const rawDescription = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const totalAmount =
+      typeof req.body?.totalAmount === 'string'
+        ? parseAmountInput(req.body.totalAmount)
+        : Number(req.body?.totalAmount);
 
-    if (!customerName || !customerMobile || !description || !Number.isFinite(totalAmount) || totalAmount <= 0) {
-      res.status(400).json({ error: 'لطفاً نام مشتری، شماره موبایل، شرح سفارش و مبلغ معتبر را وارد نمایید.' });
-      return;
+    let lineItems: OrderLineItem[] = [];
+    if (typeof req.body?.lineItems === 'string' && req.body.lineItems.trim()) {
+      try {
+        const parsed = JSON.parse(req.body.lineItems);
+        if (Array.isArray(parsed)) {
+          lineItems = parsed
+            .slice(0, 200)
+            .map((raw): OrderLineItem | null => {
+              if (!raw || typeof raw !== 'object') return null;
+              const row = raw as Record<string, unknown>;
+              const title = typeof row.title === 'string' ? row.title.trim() : '';
+              const code = typeof row.code === 'string' ? row.code.trim() : undefined;
+              const quantity = Number(row.quantity);
+              const unitPrice = Math.max(0, Math.round(Number(row.unitPrice) || 0));
+              const sepidarItemId =
+                row.sepidarItemId !== undefined && row.sepidarItemId !== null && Number.isFinite(Number(row.sepidarItemId))
+                  ? Number(row.sepidarItemId)
+                  : null;
+              if (!title || !Number.isFinite(quantity) || quantity <= 0) return null;
+              return { title, code, quantity, unitPrice, sepidarItemId };
+            })
+            .filter((it): it is OrderLineItem => it !== null);
+        }
+      } catch {
+        res.status(400).json({ error: 'فرمت لیست اقلام سفارش نامعتبر است.' });
+        return;
+      }
     }
-    if (!req.file) {
-      res.status(400).json({ error: 'آپلود فایل PDF پیش‌فاکتور الزامی است.' });
+
+    const description =
+      rawDescription ||
+      (lineItems.length > 0
+        ? formatSepidarOrderItemsSummary(
+            lineItems.map((it) => ({
+              itemId: it.sepidarItemId ?? 0,
+              code: it.code || '',
+              title: it.title,
+              quantity: it.quantity,
+              unitPriceToman: it.unitPrice,
+              sepidarPriceRaw: null,
+              inventory: 0,
+            })),
+          )
+        : '');
+
+    if (!customerName || !customerMobile || (!description && lineItems.length === 0) || !Number.isFinite(totalAmount) || totalAmount <= 0) {
+      res.status(400).json({ error: 'لطفاً نام مشتری، شماره موبایل، اقلام یا شرح سفارش و مبلغ معتبر را وارد نمایید.' });
       return;
     }
 
@@ -513,8 +561,9 @@ async function startServer(): Promise<void> {
       customerName,
       customerMobile,
       description,
+      lineItems,
       totalAmount,
-      proformaPdfUrl: `/uploads/${req.file.filename}`,
+      proformaPdfUrl: req.file ? `/uploads/${req.file.filename}` : '',
       createdById: user.id,
       createdByName: user.fullName,
       actorRole: ROLE_LABELS_FA[user.role],

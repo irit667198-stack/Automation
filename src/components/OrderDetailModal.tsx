@@ -25,6 +25,7 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { OrderLineItemsTable } from './SepidarLookupFields';
 
 interface OrderDetailModalProps {
   order: Order;
@@ -285,24 +286,40 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   </div>
                 )}
               </div>
-              <div className="pt-2 border-t border-slate-100">
-                <div className="text-xs text-slate-500 mb-1">شرح سفارش</div>
-                <p className="text-sm text-slate-700 leading-relaxed">{order.description}</p>
-              </div>
+              {order.lineItems && order.lineItems.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="text-xs font-semibold text-slate-700">اقلام سفارش</div>
+                  <OrderLineItemsTable items={order.lineItems} totalAmount={order.totalAmount} />
+                </div>
+              )}
+              {order.description && (
+                <div className="pt-2 border-t border-slate-100">
+                  <div className="text-xs text-slate-500 mb-1">
+                    {order.lineItems && order.lineItems.length > 0 ? 'توضیحات تکمیلی' : 'شرح سفارش'}
+                  </div>
+                  <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">{order.description}</p>
+                </div>
+              )}
             </div>
 
             {/* Documents & Customer Signature */}
             <div className="border border-slate-200 rounded-xl p-5 space-y-4">
               <h3 className="text-sm font-bold text-slate-900">اسناد و امضای دیجیتال</h3>
               <div className="space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() => onOpenPdf(order.proformaPdfUrl, `پیش‌فاکتور ${order.orderCode}`)}
-                  className="w-full py-2.5 px-3.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <FileText className="w-4 h-4 text-blue-700" />
-                  <span>مشاهده PDF پیش‌فاکتور</span>
-                </button>
+                {order.proformaPdfUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPdf(order.proformaPdfUrl, `پیش‌فاکتور ${order.orderCode}`)}
+                    className="w-full py-2.5 px-3.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4 text-blue-700" />
+                    <span>مشاهده PDF پیش‌فاکتور</span>
+                  </button>
+                ) : (
+                  <div className="w-full py-2.5 px-3.5 bg-slate-50 border border-dashed border-slate-200 text-slate-500 text-xs rounded-lg text-center">
+                    فایل PDF پیش‌فاکتور بارگذاری نشده است.
+                  </div>
+                )}
                 {order.finalInvoicePdfUrl && (
                   <button
                     type="button"

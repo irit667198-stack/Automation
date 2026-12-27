@@ -12,6 +12,7 @@ import {
   type Message,
   type Order,
   type OrderAuditLog,
+  type OrderLineItem,
   type OrderStatus,
   type SmsLog,
   type SmsSettings,
@@ -180,6 +181,7 @@ export interface DatabaseStore {
     customerName: string;
     customerMobile: string;
     description: string;
+    lineItems?: OrderLineItem[];
     totalAmount: number;
     proformaPdfUrl: string;
     createdById: number;
@@ -612,6 +614,7 @@ function createSqliteStore(db: any): DatabaseStore {
       customer_name TEXT NOT NULL,
       customer_mobile TEXT NOT NULL,
       description TEXT NOT NULL,
+      line_items TEXT NOT NULL DEFAULT '[]',
       total_amount REAL NOT NULL,
       proforma_pdf_url TEXT NOT NULL,
       final_invoice_pdf_url TEXT,
@@ -774,6 +777,11 @@ function createSqliteStore(db: any): DatabaseStore {
     db.exec(`ALTER TABLE sepidar_settings ADD COLUMN enc_mode TEXT NOT NULL DEFAULT 'raw_be'`);
   }
 
+  const orderCols = db.prepare('PRAGMA table_info(orders)').all() as { name: string }[];
+  if (!orderCols.some((c) => c.name === 'line_items')) {
+    db.exec(`ALTER TABLE orders ADD COLUMN line_items TEXT NOT NULL DEFAULT '[]'`);
+  }
+
   const sepidarSettingsRow = db.prepare('SELECT id FROM sepidar_settings WHERE id = 1').get();
   if (!sepidarSettingsRow) {
     db.prepare(
@@ -871,6 +879,14 @@ function createSqliteStore(db: any): DatabaseStore {
       customerName: row.customer_name,
       customerMobile: row.customer_mobile,
       description: row.description,
+      lineItems: (() => {
+        try {
+          const parsed = row.line_items ? JSON.parse(row.line_items) : [];
+          return Array.isArray(parsed) ? (parsed as OrderLineItem[]) : [];
+        } catch {
+          return [];
+        }
+      })(),
       totalAmount: Number(row.total_amount),
       proformaPdfUrl: row.proforma_pdf_url,
       finalInvoicePdfUrl: row.final_invoice_pdf_url,
@@ -1511,17 +1527,18 @@ function createSqliteStore(db: any): DatabaseStore {
       const info = db
         .prepare(
           `INSERT INTO orders (
-            order_code, invoice_number, customer_name, customer_mobile, description, total_amount,
+            order_code, invoice_number, customer_name, customer_mobile, description, line_items, total_amount,
             proforma_pdf_url, final_invoice_pdf_url, status, payment_type, payment_notes,
             sales_rep_confirmed, public_token, customer_signature_url, customer_signed_at, customer_signed_ip,
             fulfillment_type, fulfillment_notes, created_by_id, created_by_name, created_at, updated_at
-          ) VALUES (?, NULL, ?, ?, ?, ?, ?, NULL, 'PENDING_SALES_MANAGER_PROFORMA', NULL, NULL, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'PENDING_SALES_MANAGER_PROFORMA', NULL, NULL, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
         )
         .run(
           orderCode,
           input.customerName,
           input.customerMobile,
           input.description,
+          JSON.stringify(input.lineItems || []),
           input.totalAmount,
           input.proformaPdfUrl,
           publicToken,
@@ -1554,6 +1571,7 @@ function createSqliteStore(db: any): DatabaseStore {
         customer_name: patch.customerName !== undefined ? patch.customerName : existing.customer_name,
         customer_mobile: patch.customerMobile !== undefined ? patch.customerMobile : existing.customer_mobile,
         description: patch.description !== undefined ? patch.description : existing.description,
+        line_items: patch.lineItems !== undefined ? JSON.stringify(patch.lineItems) : existing.line_items || '[]',
         total_amount: patch.totalAmount !== undefined ? patch.totalAmount : existing.total_amount,
         proforma_pdf_url: patch.proformaPdfUrl !== undefined ? patch.proformaPdfUrl : existing.proforma_pdf_url,
         final_invoice_pdf_url:
@@ -1576,7 +1594,7 @@ function createSqliteStore(db: any): DatabaseStore {
       };
       db.prepare(
         `UPDATE orders SET
-          invoice_number = ?, customer_name = ?, customer_mobile = ?, description = ?, total_amount = ?,
+          invoice_number = ?, customer_name = ?, customer_mobile = ?, description = ?, line_items = ?, total_amount = ?,
           proforma_pdf_url = ?, final_invoice_pdf_url = ?, status = ?, payment_type = ?, payment_notes = ?,
           sales_rep_confirmed = ?, customer_signature_url = ?, customer_signed_at = ?, customer_signed_ip = ?,
           fulfillment_type = ?, fulfillment_notes = ?, updated_at = ?
@@ -1586,6 +1604,7 @@ function createSqliteStore(db: any): DatabaseStore {
         next.customer_name,
         next.customer_mobile,
         next.description,
+        next.line_items,
         next.total_amount,
         next.proforma_pdf_url,
         next.final_invoice_pdf_url,
@@ -2261,6 +2280,7 @@ function createJsonStore(jsonPath: string): DatabaseStore {
         customerName: input.customerName,
         customerMobile: input.customerMobile,
         description: input.description,
+        lineItems: input.lineItems || [],
         totalAmount: input.totalAmount,
         proformaPdfUrl: input.proformaPdfUrl,
         finalInvoicePdfUrl: null,
