@@ -71,6 +71,7 @@ import {
   normalizeSepidarBaseUrl,
   parseSepidarSerial,
   toPublicSepidarSettings,
+  toTomanFromSepidarAmount,
   type SepidarAmountUnit,
 } from './src/shared/sepidar.ts';
 import {
@@ -2102,6 +2103,93 @@ async function startServer(): Promise<void> {
         );
       }
       res.json({ invoices, total: invoices.length });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  // Read-only Sepidar lookup endpoints for Proforma Creation autocomplete
+  // Accessible to Admin, viewSepidar, or createProforma users
+  const requireSepidarLookupAccess = (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
+    const user = req.authUser;
+    if (
+      !user ||
+      (user.role !== 'ADMIN' && !user.permissions.viewSepidar && !user.permissions.createProforma)
+    ) {
+      res.status(403).json({ error: 'شما مجوز جستجو در اطلاعات سپیدار را ندارید.' });
+      return;
+    }
+    next();
+  };
+
+  app.get('/api/sepidar/lookup/status', requireAuth, requireSepidarLookupAccess, (_req, res) => {
+    const s = store.getSepidarSettings();
+    res.json({
+      available: Boolean(s.enabled && s.publicKeyXml && s.integrationId),
+      amountUnit: s.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL',
+    });
+  });
+
+  app.get('/api/sepidar/lookup/customers', requireAuth, requireSepidarLookupAccess, async (req, res) => {
+    const s = store.getSepidarSettings();
+    if (!s.enabled || !s.publicKeyXml || !s.integrationId) {
+      res.json({ customers: [], available: false });
+      return;
+    }
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const refresh = req.query.refresh === '1';
+      let customers = await getSepidarCustomers(store, refresh);
+      if (q) {
+        customers = customers.filter(
+          (c) =>
+            c.title.toLowerCase().includes(q) ||
+            c.code.toLowerCase().includes(q) ||
+            c.phoneNumber.includes(q) ||
+            c.mobile.includes(q),
+        );
+      }
+      const compact = customers.slice(0, 25).map((c) => ({
+        id: c.id,
+        code: c.code,
+        title: c.title,
+        mobile: c.mobile,
+        phoneNumber: c.phoneNumber,
+      }));
+      res.json({ customers: compact, available: true });
+    } catch (err) {
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/sepidar/lookup/items', requireAuth, requireSepidarLookupAccess, async (req, res) => {
+    const s = store.getSepidarSettings();
+    if (!s.enabled || !s.publicKeyXml || !s.integrationId) {
+      res.json({ items: [], available: false, amountUnit: s.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL' });
+      return;
+    }
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const refresh = req.query.refresh === '1';
+      const sourceUnit: SepidarAmountUnit = s.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL';
+      let items = await getSepidarItems(store, refresh);
+      if (q) {
+        items = items.filter(
+          (it) =>
+            it.title.toLowerCase().includes(q) ||
+            it.code.toLowerCase().includes(q) ||
+            it.barcode.toLowerCase().includes(q),
+        );
+      }
+      const compact = items.slice(0, 25).map((it) => ({
+        id: it.id,
+        code: it.code,
+        title: it.title,
+        price: it.price,
+        priceToman: toTomanFromSepidarAmount(it.price, sourceUnit),
+        totalInventory: it.totalInventory,
+      }));
+      res.json({ items: compact, available: true, amountUnit: sourceUnit });
     } catch (err) {
       res.status(502).json({ error: (err as Error).message });
     }

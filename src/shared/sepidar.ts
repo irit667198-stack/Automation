@@ -441,3 +441,52 @@ export function normalizeSepidarInvoices(
     };
   });
 }
+
+export interface SepidarOrderLineItem {
+  itemId: number;
+  code: string;
+  title: string;
+  quantity: number;
+  unitPriceToman: number;
+  sepidarPriceRaw: number | null;
+  inventory: number;
+}
+
+/**
+ * Converts a raw Sepidar price to Toman (the workflow order currency).
+ * Sepidar defaults to RIAL, so amounts are divided by 10 when sourceUnit === 'RIAL'.
+ */
+export function toTomanFromSepidarAmount(
+  amount: number | null | undefined,
+  sourceUnit: SepidarAmountUnit,
+): number | null {
+  if (amount === null || amount === undefined || !Number.isFinite(amount) || amount < 0) {
+    return null;
+  }
+  return sourceUnit === 'RIAL' ? Math.round(amount / 10) : Math.round(amount);
+}
+
+export function sumSepidarOrderLineItems(items: SepidarOrderLineItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    const qty = Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : 0;
+    const price = Number.isFinite(item.unitPriceToman) && item.unitPriceToman >= 0 ? item.unitPriceToman : 0;
+    total += Math.round(qty * price);
+  }
+  return total;
+}
+
+export function formatSepidarOrderItemsSummary(items: SepidarOrderLineItem[]): string {
+  const valid = items.filter((it) => it.title.trim() && it.quantity > 0);
+  if (valid.length === 0) return '';
+  return valid
+    .map((item, idx) => {
+      const codePart = item.code ? ` (کد ${item.code})` : '';
+      const lineTotal = Math.round(item.quantity * Math.max(0, item.unitPriceToman));
+      const unitStr = Math.max(0, Math.round(item.unitPriceToman)).toLocaleString('en-US');
+      const totalStr = lineTotal.toLocaleString('en-US');
+      return `${idx + 1}. ${item.title}${codePart} × ${item.quantity} — فی: ${unitStr} تومان — جمع: ${totalStr} تومان`;
+    })
+    .join('\n');
+}
+

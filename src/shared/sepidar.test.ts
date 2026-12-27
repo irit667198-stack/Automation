@@ -8,7 +8,10 @@ import {
   normalizeSepidarItems,
   normalizeSepidarQuotations,
   parseSepidarSerial,
+  formatSepidarOrderItemsSummary,
+  sumSepidarOrderLineItems,
   toPublicSepidarSettings,
+  toTomanFromSepidarAmount,
   unwrapSepidarList,
   uuidToDotNetGuidBytesLE,
   uuidToRawBytesBE,
@@ -111,3 +114,20 @@ test('uuidToRawBytesBE and uuidToDotNetGuidBytesLE produce exact 16-byte RFC and
   assert.equal(le, '0403020106050807090a0b0c0d0e0f10');
   assert.throws(() => uuidToRawBytesBE('not-a-uuid'));
 });
+
+test('toTomanFromSepidarAmount, sumSepidarOrderLineItems, and formatSepidarOrderItemsSummary work accurately', () => {
+  assert.equal(toTomanFromSepidarAmount(1_500_000, 'RIAL'), 150_000);
+  assert.equal(toTomanFromSepidarAmount(150_000, 'TOMAN'), 150_000);
+  assert.equal(toTomanFromSepidarAmount(null, 'RIAL'), null);
+  assert.equal(toTomanFromSepidarAmount(-5, 'RIAL'), null);
+
+  const items = [
+    { itemId: 1, code: '101', title: 'کابل شبکه', quantity: 2, unitPriceToman: 150_000, sepidarPriceRaw: 1_500_000, inventory: 10 },
+    { itemId: 2, code: '', title: 'سوکت RJ45', quantity: 5, unitPriceToman: 10_000, sepidarPriceRaw: 100_000, inventory: 50 },
+  ];
+  assert.equal(sumSepidarOrderLineItems(items), 350_000);
+  const summary = formatSepidarOrderItemsSummary(items);
+  assert.match(summary, /1\. کابل شبکه \(کد 101\) × 2 — فی: 150,000 تومان — جمع: 300,000 تومان/);
+  assert.match(summary, /2\. سوکت RJ45 × 5 — فی: 10,000 تومان — جمع: 50,000 تومان/);
+});
+

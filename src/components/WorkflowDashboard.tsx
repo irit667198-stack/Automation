@@ -12,9 +12,20 @@ import {
   type UserPublic,
   type WorkflowStageConfig,
 } from '../shared/workflow';
+import {
+  formatSepidarOrderItemsSummary,
+  sumSepidarOrderLineItems,
+  type SepidarAmountUnit,
+  type SepidarOrderLineItem,
+} from '../shared/sepidar';
 import { apiRequest } from '../utils/api';
 import { OrderDetailModal } from './OrderDetailModal';
 import { PdfViewerModal } from './PdfViewerModal';
+import {
+  SepidarCustomerInput,
+  SepidarItemPicker,
+  type SepidarCustomerOption,
+} from './SepidarLookupFields';
 
 interface WorkflowDashboardProps {
   user: UserPublic;
@@ -83,6 +94,50 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
   const [proformaPdf, setProformaPdf] = useState<File | null>(null);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState('');
+  const [sepidarLookup, setSepidarLookup] = useState<{ available: boolean; amountUnit: SepidarAmountUnit }>({
+    available: false,
+    amountUnit: 'RIAL',
+  });
+  const [selectedSepidarItems, setSelectedSepidarItems] = useState<SepidarOrderLineItem[]>([]);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    let cancelled = false;
+    apiRequest<{ available: boolean; amountUnit: SepidarAmountUnit }>('/api/sepidar/lookup/status', { token })
+      .then((res) => {
+        if (!cancelled) {
+          setSepidarLookup({
+            available: Boolean(res.available),
+            amountUnit: res.amountUnit === 'TOMAN' ? 'TOMAN' : 'RIAL',
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSepidarLookup({ available: false, amountUnit: 'RIAL' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, token]);
+
+  function handleSepidarCustomerSelected(customer: SepidarCustomerOption) {
+    setCustomerName(customer.title);
+    const phone = (customer.mobile || customer.phoneNumber || '').trim();
+    if (phone) {
+      setCustomerMobile(phone);
+    }
+  }
+
+  function handleSepidarItemsChanged(nextItems: SepidarOrderLineItem[]) {
+    setSelectedSepidarItems(nextItems);
+    if (nextItems.length > 0) {
+      const nextTotal = sumSepidarOrderLineItems(nextItems);
+      if (nextTotal > 0) {
+        setTotalAmount(String(nextTotal));
+      }
+      setDescription(formatSepidarOrderItemsSummary(nextItems));
+    }
+  }
 
   const canCreate = user.role === 'ADMIN' || user.permissions.createProforma;
 
@@ -150,6 +205,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
       setDescription('');
       setTotalAmount('');
       setProformaPdf(null);
+      setSelectedSepidarItems([]);
       setSelectedOrderId(res.order.id);
     } catch (err) {
       setCreateError((err as Error).message);
@@ -346,9 +402,9 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label="ثبت پیش‌فاکتور جدید"
-            className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden"
+            className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden"
           >
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h2 className="text-base font-bold text-slate-900">مرحله ۱: ثبت پیش‌فاکتور جدید</h2>
               <button
                 type="button"
@@ -360,7 +416,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleCreateSubmit} className="p-6 space-y-4">
+            <form onSubmit={handleCreateSubmit} className="p-6 space-y-4 overflow-y-auto">
               {createError && (
                 <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -368,20 +424,14 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
                 </div>
               )}
 
-              <div>
-                <label htmlFor="new-customer-name" className="block text-xs font-medium text-slate-700 mb-1">
-                  نام مشتری / شرکت
-                </label>
-                <input
-                  id="new-customer-name"
-                  type="text"
-                  required
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="مثلاً: شرکت مهندسی آذرخش"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
+              <SepidarCustomerInput
+                id="new-customer-name"
+                token={token}
+                sepidarAvailable={sepidarLookup.available}
+                value={customerName}
+                onChange={setCustomerName}
+                onSelectCustomer={handleSepidarCustomerSelected}
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -415,6 +465,15 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = ({
                   />
                 </div>
               </div>
+
+              {sepidarLookup.available && (
+                <SepidarItemPicker
+                  token={token}
+                  amountUnit={sepidarLookup.amountUnit}
+                  selectedItems={selectedSepidarItems}
+                  onChangeItems={handleSepidarItemsChanged}
+                />
+              )}
 
               <div>
                 <label htmlFor="new-order-desc" className="block text-xs font-medium text-slate-700 mb-1">
