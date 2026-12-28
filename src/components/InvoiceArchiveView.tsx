@@ -29,6 +29,7 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { resolvePublicCustomerBaseUrl } from '../shared/domainSsl';
 import { OrderDetailModal } from './OrderDetailModal';
 import { PdfViewerModal } from './PdfViewerModal';
 
@@ -184,7 +185,17 @@ export const InvoiceArchiveView: React.FC<InvoiceArchiveViewProps> = ({
   }
 
   async function handleCopyCustomerLink(publicToken: string) {
-    const url = `${window.location.origin}/verify-invoice/${publicToken}`;
+    let base = resolvePublicCustomerBaseUrl({
+      requestProto: window.location.protocol.replace(':', ''),
+      requestHost: window.location.host,
+    });
+    try {
+      const res = await apiRequest<{ publicBaseUrl?: string }>('/api/public/settings');
+      if (res.publicBaseUrl) base = res.publicBaseUrl.replace(/\/+$/, '');
+    } catch {
+      // Keep resolved public fallback
+    }
+    const url = `${base}/verify-invoice/${publicToken}`;
     try {
       await navigator.clipboard.writeText(url);
       setNotice('لینک عمومی فاکتور مشتری در حافظه کپی شد.');

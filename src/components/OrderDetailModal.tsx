@@ -25,6 +25,7 @@ import {
   type WorkflowStageConfig,
 } from '../shared/workflow';
 import { apiRequest } from '../utils/api';
+import { resolvePublicCustomerBaseUrl } from '../shared/domainSsl';
 import { OrderLineItemsTable } from './SepidarLookupFields';
 
 interface OrderDetailModalProps {
@@ -75,7 +76,28 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
   const currentStepNum = STATUS_STEP_NUMBER[order.status] || 1;
   const activeStageConfig = stages.find((s) => s.stepNumber === currentStepNum);
-  const publicUrl = `${window.location.origin}/verify-invoice/${order.publicToken}`;
+  const [publicBaseUrl, setPublicBaseUrl] = useState(() =>
+    resolvePublicCustomerBaseUrl({
+      requestProto: window.location.protocol.replace(':', ''),
+      requestHost: window.location.host,
+    }),
+  );
+
+  React.useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ publicBaseUrl?: string }>('/api/public/settings')
+      .then((res) => {
+        if (!cancelled && res.publicBaseUrl) {
+          setPublicBaseUrl(res.publicBaseUrl.replace(/\/+$/, ''));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const publicUrl = `${publicBaseUrl}/verify-invoice/${order.publicToken}`;
 
   async function runJsonAction(endpoint: string, body: unknown, successText?: string) {
     setBusy(true);

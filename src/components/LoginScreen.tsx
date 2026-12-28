@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Building2, Lock, UserCheck, UserPlus, AlertCircle } from 'lucide-react';
+import { Building2, Lock, UserPlus, AlertCircle } from 'lucide-react';
 import { apiRequest } from '../utils/api';
 import type { SystemSettings, UserPublic } from '../shared/workflow';
 
@@ -7,15 +7,6 @@ interface LoginScreenProps {
   systemSettings: SystemSettings;
   onSuccess: (token: string, user: UserPublic) => void;
 }
-
-const DEMO_ACCOUNTS = [
-  { label: 'مدیر سیستم', username: 'admin', pass: 'admin123', role: 'Admin' },
-  { label: 'کارشناس فروش', username: 'sales1', pass: '123456', role: 'Sales Rep' },
-  { label: 'مدیر فروش', username: 'manager1', pass: '123456', role: 'Sales Mgr' },
-  { label: 'واحد مالی', username: 'finance1', pass: '123456', role: 'Finance' },
-  { label: 'ارسال به انبار', username: 'dispatcher1', pass: '123456', role: 'Dispatcher' },
-  { label: 'سرپرست انبار', username: 'warehouse1', pass: '123456', role: 'Warehouse' },
-];
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ systemSettings, onSuccess }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -193,33 +184,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ systemSettings, onSucc
                 <span>{loading ? 'در حال بررسی...' : 'ورود به سامانه'}</span>
               </button>
             </form>
-
-            <div className="mt-7 pt-5 border-t border-slate-200">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 mb-3">
-                <UserCheck className="w-4 h-4 text-slate-500" />
-                <span>ورود سریع با حساب‌های نمونه:</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                {DEMO_ACCOUNTS.map((acc) => (
-                  <button
-                    key={acc.username}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => {
-                      setUsername(acc.username);
-                      setPassword(acc.pass);
-                      void submitLogin(acc.username, acc.pass);
-                    }}
-                    className="text-right px-3 py-2 border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 rounded-lg transition-colors cursor-pointer"
-                  >
-                    <div className="text-xs font-semibold text-slate-800">{acc.label}</div>
-                    <div className="text-[11px] text-slate-500 font-mono mt-0.5" dir="ltr">
-                      {acc.username}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
           </>
         ) : (
           <form onSubmit={handleRegisterSubmit} className="space-y-3.5">

@@ -505,7 +505,7 @@ function createSqliteStore(db: any): DatabaseStore {
       company_subtitle TEXT NOT NULL,
       company_phone TEXT NOT NULL DEFAULT '',
       company_address TEXT NOT NULL DEFAULT '',
-      allow_self_registration INTEGER NOT NULL DEFAULT 1
+      allow_self_registration INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS domain_ssl_settings (
@@ -755,6 +755,16 @@ function createSqliteStore(db: any): DatabaseStore {
       DEFAULT_SYSTEM_SETTINGS.companyAddress,
       DEFAULT_SYSTEM_SETTINGS.allowSelfRegistration ? 1 : 0,
     );
+  }
+
+  // One-time migration: disable public self-registration by default on existing installs
+  // (future admin toggles inside the CMS panel are preserved across restarts).
+  const disableSelfRegMig = db
+    .prepare("SELECT val FROM sequences WHERE name = 'mig_disable_self_reg_v1'")
+    .get();
+  if (!disableSelfRegMig) {
+    db.prepare('UPDATE system_settings SET allow_self_registration = 0 WHERE id = 1').run();
+    db.prepare("INSERT INTO sequences (name, val) VALUES ('mig_disable_self_reg_v1', 1)").run();
   }
 
   const domainSslRow = db.prepare('SELECT id FROM domain_ssl_settings WHERE id = 1').get();

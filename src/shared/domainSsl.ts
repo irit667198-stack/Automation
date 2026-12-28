@@ -115,6 +115,52 @@ export function buildPublicBaseUrl(domain: string, useHttps: boolean): string {
   return `${useHttps ? 'https' : 'http'}://${normalized}`;
 }
 
+export const DEFAULT_PUBLIC_CUSTOMER_BASE_URL = 'https://auto.hotspotnet.ir';
+
+function isPublicHostOrUrl(rawUrlOrHost: string): boolean {
+  const normalized = normalizeDomainInput(rawUrlOrHost);
+  if (!normalized) return false;
+  if (normalized === 'localhost' || normalized.endsWith('.localhost') || normalized.endsWith('.local')) {
+    return false;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(normalized)) {
+    return !isPrivateOrLoopbackIp(normalized);
+  }
+  return isValidDomainName(normalized);
+}
+
+/**
+ * Resolves the public URL used inside customer-facing SMS verification links.
+ * Never leaks private LAN hosts (e.g. 192.168.6.13:3000) or localhost when
+ * employees access the app internally.
+ */
+export function resolvePublicCustomerBaseUrl(input: {
+  adminDomain?: string;
+  adminUseHttps?: boolean;
+  envBaseUrl?: string;
+  requestProto?: string;
+  requestHost?: string;
+  fallbackBaseUrl?: string;
+}): string {
+  const fromAdmin = buildPublicBaseUrl(input.adminDomain || '', input.adminUseHttps !== false);
+  if (fromAdmin) {
+    return fromAdmin;
+  }
+
+  const envUrl = (input.envBaseUrl || '').trim().replace(/\/+$/, '');
+  if (envUrl && isPublicHostOrUrl(envUrl)) {
+    return envUrl;
+  }
+
+  const host = (input.requestHost || '').trim();
+  if (host && isPublicHostOrUrl(host)) {
+    const proto = input.requestProto === 'https' ? 'https' : 'http';
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+
+  return (input.fallbackBaseUrl || DEFAULT_PUBLIC_CUSTOMER_BASE_URL).replace(/\/+$/, '');
+}
+
 export const SSL_HELPER_INSTALLED_PATH = '/usr/local/sbin/office-automation-ssl';
 
 export function buildCertbotHelperCommand(domain: string, email: string): string {

@@ -7,6 +7,7 @@ import {
   isValidDomainName,
   isValidEmail,
   normalizeDomainInput,
+  resolvePublicCustomerBaseUrl,
 } from './domainSsl';
 
 test('normalizeDomainInput cleans protocol, paths, ports, and trailing slashes', () => {
@@ -62,3 +63,56 @@ test('buildPublicBaseUrl and buildCertbotHelperCommand validate inputs before bu
   );
   assert.equal(buildCertbotHelperCommand('bad;cmd', 'admin@hotspotnet.ir'), '');
 });
+
+test('resolvePublicCustomerBaseUrl never emits LAN or localhost URLs for customer SMS links', () => {
+  // Configured admin domain always wins, even if request came from local LAN IP
+  assert.equal(
+    resolvePublicCustomerBaseUrl({
+      adminDomain: 'auto.hotspotnet.ir',
+      adminUseHttps: true,
+      requestProto: 'http',
+      requestHost: '192.168.6.13:3000',
+    }),
+    'https://auto.hotspotnet.ir',
+  );
+
+  // Without admin domain, LAN host falls back to public fallback domain
+  assert.equal(
+    resolvePublicCustomerBaseUrl({
+      adminDomain: '',
+      envBaseUrl: 'http://192.168.6.12:3000',
+      requestProto: 'http',
+      requestHost: '192.168.6.13:3000',
+    }),
+    'https://auto.hotspotnet.ir',
+  );
+
+  // Localhost also falls back to public domain
+  assert.equal(
+    resolvePublicCustomerBaseUrl({
+      requestProto: 'http',
+      requestHost: 'localhost:3000',
+    }),
+    'https://auto.hotspotnet.ir',
+  );
+
+  // Valid public envBaseUrl is honored when admin domain is blank
+  assert.equal(
+    resolvePublicCustomerBaseUrl({
+      envBaseUrl: 'https://portal.example.ir/',
+      requestProto: 'http',
+      requestHost: '192.168.6.13:3000',
+    }),
+    'https://portal.example.ir',
+  );
+
+  // Valid external requestHost is honored when no admin domain or env URL is set
+  assert.equal(
+    resolvePublicCustomerBaseUrl({
+      requestProto: 'https',
+      requestHost: 'auto.hotspotnet.ir',
+    }),
+    'https://auto.hotspotnet.ir',
+  );
+});
+

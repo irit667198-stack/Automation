@@ -25,10 +25,10 @@ import {
   computeInvoiceReportSummary,
 } from './src/shared/invoiceArchive.ts';
 import {
-  buildPublicBaseUrl,
   isValidDomainName,
   isValidEmail,
   normalizeDomainInput,
+  resolvePublicCustomerBaseUrl,
 } from './src/shared/domainSsl.ts';
 import {
   evaluateScheduledBackupSlot,
@@ -100,19 +100,12 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
-function resolveBaseUrl(req: express.Request): string {
-  const configured = process.env.APP_BASE_URL?.trim();
-  if (configured && !configured.includes('localhost')) {
-    return configured.replace(/\/+$/, '');
-  }
+function extractRequestProtoAndHost(req: express.Request): { proto: string; host: string } {
   const protoHeader = req.headers['x-forwarded-proto'];
-  const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader || req.protocol || 'http';
+  const proto = String(Array.isArray(protoHeader) ? protoHeader[0] : protoHeader || req.protocol || 'http');
   const hostHeader = req.headers['x-forwarded-host'];
-  const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || req.get('host');
-  if (host) {
-    return `${proto}://${host}`.replace(/\/+$/, '');
-  }
-  return (configured || `http://localhost:${PORT}`).replace(/\/+$/, '');
+  const host = String(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || req.get('host') || '');
+  return { proto, host };
 }
 
 function safeUploadPathFromUrl(urlPath: string): string | null {
@@ -147,11 +140,14 @@ async function startServer(): Promise<void> {
 
   function getActiveBaseUrl(req: express.Request): string {
     const domainCfg = store.getDomainSslSettings();
-    const configuredFromAdmin = buildPublicBaseUrl(domainCfg.domain, domainCfg.useHttps);
-    if (configuredFromAdmin) {
-      return configuredFromAdmin;
-    }
-    return resolveBaseUrl(req);
+    const { proto, host } = extractRequestProtoAndHost(req);
+    return resolvePublicCustomerBaseUrl({
+      adminDomain: domainCfg.domain,
+      adminUseHttps: domainCfg.useHttps,
+      envBaseUrl: process.env.APP_BASE_URL,
+      requestProto: proto,
+      requestHost: host,
+    });
   }
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
@@ -333,8 +329,11 @@ async function startServer(): Promise<void> {
     res.json({ user: req.authUser });
   });
 
-  app.get('/api/public/settings', (_req, res) => {
-    res.json({ settings: store.getSystemSettings() });
+  app.get('/api/public/settings', (req, res) => {
+    res.json({
+      settings: store.getSystemSettings(),
+      publicBaseUrl: getActiveBaseUrl(req),
+    });
   });
 
   // ==========================================

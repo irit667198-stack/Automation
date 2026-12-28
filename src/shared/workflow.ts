@@ -144,7 +144,7 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   companySubtitle: 'مدیریت پیش‌فاکتور، امضای دیجیتال مشتری، پیامک و پیام‌رسان',
   companyPhone: '',
   companyAddress: '',
-  allowSelfRegistration: true,
+  allowSelfRegistration: false,
 };
 
 export interface SmsLog {
