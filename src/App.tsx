@@ -154,6 +154,10 @@ export default function App() {
       });
     });
 
+    socket.on('orders:purged', () => {
+      setOrders([]);
+    });
+
     socket.on('message:new', (payload: { message: Message }) => {
       const msg = payload.message;
       setMessagesByConv((prev) => {

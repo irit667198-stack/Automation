@@ -329,6 +329,40 @@ async function startServer(): Promise<void> {
     res.json({ user: req.authUser });
   });
 
+  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+
+    if (!currentPassword) {
+      res.status(400).json({ error: 'لطفاً رمز عبور فعلی را وارد کنید.' });
+      return;
+    }
+    if (newPassword.length < 6 || newPassword.length > 100) {
+      res.status(400).json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' });
+      return;
+    }
+
+    const userRec = store.getUserAuthByUsername(authUser.username);
+    if (!userRec || !verifyPassword(currentPassword, userRec.passwordHash)) {
+      res.status(400).json({ error: 'رمز عبور فعلی اشتباه است.' });
+      return;
+    }
+
+    store.updateUser(authUser.id, {
+      fullName: authUser.fullName,
+      username: authUser.username,
+      password: newPassword,
+      mobile: authUser.mobile,
+      role: authUser.role,
+      department: authUser.department,
+      isActive: authUser.isActive,
+      permissions: authUser.permissions,
+    });
+
+    res.json({ ok: true, message: 'رمز عبور با موفقیت تغییر یافت.' });
+  });
+
   app.get('/api/public/settings', (req, res) => {
     res.json({
       settings: store.getSystemSettings(),
@@ -1260,6 +1294,11 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (password !== undefined && password.length > 0 && (password.length < 6 || password.length > 100)) {
+      res.status(400).json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' });
+      return;
+    }
+
     const other = store.getUserAuthByUsername(username);
     if (other && other.id !== id) {
       res.status(409).json({ error: 'این نام کاربری متعلق به کاربر دیگری است.' });
@@ -1285,12 +1324,63 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'حذف حساب کاربری که با آن وارد شده‌اید مجاز نیست.' });
       return;
     }
+    const target = store.getUserById(id);
+    if (!target) {
+      res.status(404).json({ error: 'کاربر یافت نشد.' });
+      return;
+    }
+    if (target.role === 'ADMIN') {
+      const adminCount = store.listUsers().filter((u) => u.role === 'ADMIN' && u.isActive).length;
+      if (adminCount <= 1) {
+        res.status(400).json({ error: 'حذف تنها مدیر فعال سامانه مجاز نیست.' });
+        return;
+      }
+    }
     const ok = store.deleteUser(id);
     if (!ok) {
       res.status(404).json({ error: 'کاربر یافت نشد.' });
       return;
     }
     res.json({ ok: true });
+  });
+
+  // Admin-only full purge of orders/invoices for clean system handover
+  app.post('/api/admin/orders/purge-all', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const confirmText = typeof req.body?.confirmText === 'string' ? req.body.confirmText.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (confirmText !== 'حذف همه') {
+      res.status(400).json({ error: 'برای تایید پاکسازی کامل، عبارت «حذف همه» را دقیق وارد کنید.' });
+      return;
+    }
+    const userRec = store.getUserAuthByUsername(authUser.username);
+    if (!userRec || !password || !verifyPassword(password, userRec.passwordHash)) {
+      res.status(400).json({ error: 'رمز عبور مدیر سیستم صحیح نیست.' });
+      return;
+    }
+
+    const { deletedCount, uploadUrls } = store.purgeAllOrders();
+
+    // Safely delete only files belonging to purged orders within UPLOADS_DIR
+    const uniqueUrls = Array.from(new Set(uploadUrls));
+    for (const urlPath of uniqueUrls) {
+      const filePath = safeUploadPathFromUrl(urlPath);
+      if (filePath && fs.existsSync(filePath)) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // Ignore individual file removal failure
+        }
+      }
+    }
+
+    io.emit('orders:purged');
+    res.json({
+      ok: true,
+      deletedCount,
+      message: `${deletedCount} فاکتور و سفارش به‌طور کامل پاکسازی شدند و شماره‌گذاری از ابتدا تنظیم شد.`,
+    });
   });
 
   // Tab 2: Workflow Stages CMS

@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Edit3,
   Info,
+  KeyRound,
   Plus,
   Search,
   Send,
@@ -121,6 +123,23 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
 
   // Tab 5: System & Company Settings
   const [systemSettings, setSystemSettings] = useState<SystemSettings>({ ...DEFAULT_SYSTEM_SETTINGS });
+
+  // Delete User Confirm Modal
+  const [deleteUserTarget, setDeleteUserTarget] = useState<UserPublic | null>(null);
+  const [deleteUserBusy, setDeleteUserBusy] = useState(false);
+
+  // Admin Self Password Change
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNew, setPwNew] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+
+  // Admin Purge All Invoices Modal
+  const [purgeModalOpen, setPurgeModalOpen] = useState(false);
+  const [purgeConfirmText, setPurgeConfirmText] = useState('');
+  const [purgePassword, setPurgePassword] = useState('');
+  const [purgeError, setPurgeError] = useState('');
+  const [purgeBusy, setPurgeBusy] = useState(false);
 
   async function loadUsers() {
     const res = await apiRequest<{ users: UserPublic[] }>('/api/admin/users', { token });
@@ -255,14 +274,97 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
     }
   }
 
-  async function handleDeleteUser(u: UserPublic) {
+  async function handleConfirmDeleteUser() {
+    if (!deleteUserTarget) return;
     setError('');
+    setNotice('');
+    setDeleteUserBusy(true);
     try {
-      await apiRequest(`/api/admin/users/${u.id}`, { method: 'DELETE', token });
+      await apiRequest(`/api/admin/users/${deleteUserTarget.id}`, { method: 'DELETE', token });
+      const deletedName = deleteUserTarget.fullName;
+      setDeleteUserTarget(null);
       await loadUsers();
-      setNotice(`کاربر «${u.fullName}» حذف شد.`);
+      setNotice(`کاربر «${deletedName}» با موفقیت حذف شد.`);
     } catch (err) {
       setError((err as Error).message);
+      setDeleteUserTarget(null);
+    } finally {
+      setDeleteUserBusy(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    const nextPassword = pwNew.trim();
+    if (nextPassword.length < 6) {
+      setError('رمز عبور جدید باید حداقل ۶ کاراکتر باشد.');
+      return;
+    }
+    if (nextPassword !== pwConfirm.trim()) {
+      setError('رمز عبور جدید و تکرار آن یکسان نیستند.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/change-password', {
+        method: 'POST',
+        token,
+        body: {
+          currentPassword: pwCurrent,
+          newPassword: nextPassword,
+        },
+      });
+      setPwCurrent('');
+      setPwNew('');
+      setPwConfirm('');
+      setNotice(res.message || 'رمز عبور شما با موفقیت تغییر یافت.');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPwBusy(false);
+    }
+  }
+
+  async function handlePurgeAllOrders(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setPurgeError('');
+    if (purgeConfirmText.trim() !== 'حذف همه') {
+      setPurgeError('برای تایید پاکسازی، عبارت «حذف همه» را دقیق وارد کنید.');
+      return;
+    }
+    if (!purgePassword) {
+      setPurgeError('لطفاً رمز عبور مدیر سیستم را وارد کنید.');
+      return;
+    }
+    setPurgeBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; deletedCount: number; message: string }>(
+        '/api/admin/orders/purge-all',
+        {
+          method: 'POST',
+          token,
+          body: {
+            confirmText: purgeConfirmText.trim(),
+            password: purgePassword,
+          },
+        },
+      );
+      setPurgeModalOpen(false);
+      setPurgeConfirmText('');
+      setPurgePassword('');
+      setPurgeError('');
+      setNotice(
+        res.message ||
+          `${toPersianDigits(res.deletedCount)} فاکتور و سفارش به‌طور کامل پاکسازی شدند.`,
+      );
+    } catch (err) {
+      setPurgeError((err as Error).message);
+    } finally {
+      setPurgeBusy(false);
     }
   }
 
@@ -498,14 +600,24 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                 تعیین دقیق دسترسی‌های هر کاربر از جمله «کاربر مجاز ارسال به انبار» پس از تایید مشتری
               </p>
             </div>
-            <button
-              type="button"
-              onClick={openCreateUserModal}
-              className="px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              <span>افزودن کاربر</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('system')}
+                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <KeyRound className="w-4 h-4" />
+                <span>تغییر رمز عبور من</span>
+              </button>
+              <button
+                type="button"
+                onClick={openCreateUserModal}
+                className="px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>افزودن کاربر</span>
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -575,7 +687,7 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                         {u.id !== currentUser.id && (
                           <button
                             type="button"
-                            onClick={() => void handleDeleteUser(u)}
+                            onClick={() => setDeleteUserTarget(u)}
                             aria-label={`حذف ${u.fullName}`}
                             className="p-1.5 text-slate-600 hover:text-red-700 hover:bg-red-50 rounded cursor-pointer"
                           >
@@ -1268,111 +1380,221 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
 
       {/* TAB 5: System & Company Settings */}
       {activeTab === 'system' && (
-        <form onSubmit={handleSaveSystemSettings} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 max-w-3xl">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">مشخصات شرکت و تنظیمات عمومی سامانه</h2>
-            <p className="text-xs text-slate-500 mt-1">
-              این اطلاعات در صفحه ورود، منوی کناری، عنوان مرورگر و برگه تایید فاکتور مشتریان نمایش داده می‌شود.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="space-y-6 max-w-3xl">
+          <form onSubmit={handleSaveSystemSettings} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             <div>
-              <label htmlFor="sys-company-name" className="block text-xs font-medium text-slate-700 mb-1">
-                نام شرکت / سازمان
-              </label>
-              <input
-                id="sys-company-name"
-                type="text"
-                required
-                value={systemSettings.companyName}
-                onChange={(e) => setSystemSettings({ ...systemSettings, companyName: e.target.value })}
-                placeholder="مثلاً: شرکت بازرگانی و فنی پارس"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
+              <h2 className="text-sm font-bold text-slate-900">مشخصات شرکت و تنظیمات عمومی سامانه</h2>
+              <p className="text-xs text-slate-500 mt-1">
+                این اطلاعات در صفحه ورود، منوی کناری، عنوان مرورگر و برگه تایید فاکتور مشتریان نمایش داده می‌شود.
+              </p>
             </div>
 
-            <div>
-              <label htmlFor="sys-title" className="block text-xs font-medium text-slate-700 mb-1">
-                عنوان اصلی سامانه
-              </label>
-              <input
-                id="sys-title"
-                type="text"
-                required
-                value={systemSettings.systemTitle}
-                onChange={(e) => setSystemSettings({ ...systemSettings, systemTitle: e.target.value })}
-                placeholder="اتوماسیون اداری و گردش کار فروش"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="sys-company-name" className="block text-xs font-medium text-slate-700 mb-1">
+                  نام شرکت / سازمان
+                </label>
+                <input
+                  id="sys-company-name"
+                  type="text"
+                  required
+                  value={systemSettings.companyName}
+                  onChange={(e) => setSystemSettings({ ...systemSettings, companyName: e.target.value })}
+                  placeholder="مثلاً: شرکت بازرگانی و فنی پارس"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="sys-title" className="block text-xs font-medium text-slate-700 mb-1">
+                  عنوان اصلی سامانه
+                </label>
+                <input
+                  id="sys-title"
+                  type="text"
+                  required
+                  value={systemSettings.systemTitle}
+                  onChange={(e) => setSystemSettings({ ...systemSettings, systemTitle: e.target.value })}
+                  placeholder="اتوماسیون اداری و گردش کار فروش"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="sys-subtitle" className="block text-xs font-medium text-slate-700 mb-1">
+                  توضیحات کوتاه یا شعار زیرعنوان (صفحه ورود)
+                </label>
+                <input
+                  id="sys-subtitle"
+                  type="text"
+                  value={systemSettings.companySubtitle}
+                  onChange={(e) => setSystemSettings({ ...systemSettings, companySubtitle: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="sys-phone" className="block text-xs font-medium text-slate-700 mb-1">
+                  شماره تماس پشتیبانی / شرکت
+                </label>
+                <input
+                  id="sys-phone"
+                  type="text"
+                  dir="ltr"
+                  value={systemSettings.companyPhone}
+                  onChange={(e) => setSystemSettings({ ...systemSettings, companyPhone: e.target.value })}
+                  placeholder="021-88000000"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="sys-address" className="block text-xs font-medium text-slate-700 mb-1">
+                  آدرس شرکت
+                </label>
+                <input
+                  id="sys-address"
+                  type="text"
+                  value={systemSettings.companyAddress}
+                  onChange={(e) => setSystemSettings({ ...systemSettings, companyAddress: e.target.value })}
+                  placeholder="تهران، ..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
             </div>
 
-            <div className="sm:col-span-2">
-              <label htmlFor="sys-subtitle" className="block text-xs font-medium text-slate-700 mb-1">
-                توضیحات کوتاه یا شعار زیرعنوان (صفحه ورود)
+            <div className="pt-2 border-t border-slate-200">
+              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={systemSettings.allowSelfRegistration}
+                  onChange={(e) =>
+                    setSystemSettings({ ...systemSettings, allowSelfRegistration: e.target.checked })
+                  }
+                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                />
+                <span>امکان ثبت‌نام کاربران جدید در صفحه ورود اصلی فعال باشد</span>
               </label>
-              <input
-                id="sys-subtitle"
-                type="text"
-                value={systemSettings.companySubtitle}
-                onChange={(e) => setSystemSettings({ ...systemSettings, companySubtitle: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
             </div>
 
-            <div>
-              <label htmlFor="sys-phone" className="block text-xs font-medium text-slate-700 mb-1">
-                شماره تماس پشتیبانی / شرکت
-              </label>
-              <input
-                id="sys-phone"
-                type="text"
-                dir="ltr"
-                value={systemSettings.companyPhone}
-                onChange={(e) => setSystemSettings({ ...systemSettings, companyPhone: e.target.value })}
-                placeholder="021-88000000"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
-              />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                ذخیره مشخصات سامانه
+              </button>
+            </div>
+          </form>
+
+          {/* Admin Self Password Change */}
+          <form onSubmit={handleChangePassword} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div className="flex items-start gap-2.5">
+              <KeyRound className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">تغییر رمز عبور من (مدیر سیستم)</h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  برای تغییر رمز عبور حساب فعلی خود ({currentUser.fullName} ·{' '}
+                  <span className="font-mono" dir="ltr">{currentUser.username}</span>)، ابتدا رمز فعلی را وارد کنید.
+                </p>
+              </div>
             </div>
 
-            <div>
-              <label htmlFor="sys-address" className="block text-xs font-medium text-slate-700 mb-1">
-                آدرس شرکت
-              </label>
-              <input
-                id="sys-address"
-                type="text"
-                value={systemSettings.companyAddress}
-                onChange={(e) => setSystemSettings({ ...systemSettings, companyAddress: e.target.value })}
-                placeholder="تهران، ..."
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="admin-pw-current" className="block text-xs font-medium text-slate-700 mb-1">
+                  رمز عبور فعلی
+                </label>
+                <input
+                  id="admin-pw-current"
+                  type="password"
+                  dir="ltr"
+                  required
+                  autoComplete="current-password"
+                  value={pwCurrent}
+                  onChange={(e) => setPwCurrent(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+              <div>
+                <label htmlFor="admin-pw-new" className="block text-xs font-medium text-slate-700 mb-1">
+                  رمز عبور جدید (حداقل ۶ کاراکتر)
+                </label>
+                <input
+                  id="admin-pw-new"
+                  type="password"
+                  dir="ltr"
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={pwNew}
+                  onChange={(e) => setPwNew(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+              <div>
+                <label htmlFor="admin-pw-confirm" className="block text-xs font-medium text-slate-700 mb-1">
+                  تکرار رمز عبور جدید
+                </label>
+                <input
+                  id="admin-pw-confirm"
+                  type="password"
+                  dir="ltr"
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={pwConfirm}
+                  onChange={(e) => setPwConfirm(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={pwBusy}
+                className="px-5 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                {pwBusy ? 'در حال ثبت...' : 'تغییر رمز عبور'}
+              </button>
+            </div>
+          </form>
+
+          {/* Danger Zone: Purge All Invoices for Clean Handover */}
+          <div className="bg-red-50/60 border border-red-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-sm font-bold text-red-900">
+                  پاکسازی کامل فاکتورها و سفارش‌ها (تحویل خام سامانه)
+                </h2>
+                <p className="text-xs text-red-800 mt-1 leading-relaxed">
+                  این عملیات مخصوص مدیر سیستم است و تمام پیش‌فاکتورها، فاکتورهای نهایی، تاریخچه تاییدها، فایل‌های PDF و امضای مشتریان، اعلان‌ها و لاگ‌های پیامک مرتبط با سفارش‌ها را به‌طور دائم حذف می‌کند و شماره‌گذاری سفارش‌ها و فاکتورها را دوباره از <span className="font-mono font-bold">1001</span> آغاز می‌کند.
+                </p>
+                <p className="text-xs text-slate-700 mt-1.5">
+                  کاربران و دسترسی‌ها، مراحل گردش کار، تنظیمات پیامک، اتصال سپیدار، دامنه و SSL، بکاپ‌ها و پیام‌رسان دست‌نخورده باقی می‌مانند.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setPurgeConfirmText('');
+                  setPurgePassword('');
+                  setPurgeError('');
+                  setPurgeModalOpen(true);
+                }}
+                className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>پاکسازی کامل تمام فاکتورها</span>
+              </button>
             </div>
           </div>
-
-          <div className="pt-2 border-t border-slate-200">
-            <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={systemSettings.allowSelfRegistration}
-                onChange={(e) =>
-                  setSystemSettings({ ...systemSettings, allowSelfRegistration: e.target.checked })
-                }
-                className="w-4 h-4 rounded border-slate-300 text-blue-700"
-              />
-              <span>امکان ثبت‌نام کاربران جدید در صفحه ورود اصلی فعال باشد</span>
-            </label>
-          </div>
-
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-            >
-              ذخیره مشخصات سامانه
-            </button>
-          </div>
-        </form>
+        </div>
       )}
 
       {/* User Create/Edit Modal */}
@@ -1544,6 +1766,151 @@ export const AdminCmsPanel: React.FC<AdminCmsPanelProps> = ({
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
                 >
                   ذخیره کاربر
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete User Confirmation Modal */}
+      {deleteUserTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="تایید حذف کاربر"
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-700">
+                <AlertTriangle className="w-4 h-4" />
+                <h3 className="text-sm font-bold text-slate-900">تایید حذف کاربر</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteUserTarget(null)}
+                disabled={deleteUserBusy}
+                aria-label="بستن"
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-700 leading-relaxed">
+              <p>
+                آیا از حذف کاربر <strong className="text-slate-900">{deleteUserTarget.fullName}</strong>{' '}
+                (<span className="font-mono" dir="ltr">{deleteUserTarget.username}</span>) اطمینان دارید؟
+              </p>
+              <p className="text-red-700 font-medium">
+                این عمل قابل بازگشت نیست و دسترسی این کاربر به سامانه بلافاصله قطع می‌شود.
+              </p>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteUserBusy}
+                onClick={() => setDeleteUserTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={deleteUserBusy}
+                onClick={() => void handleConfirmDeleteUser()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 disabled:bg-red-400 rounded-lg cursor-pointer"
+              >
+                {deleteUserBusy ? 'در حال حذف...' : 'بله، حذف شود'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Purge All Invoices Confirmation Modal */}
+      {purgeModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="تایید پاکسازی کامل فاکتورها"
+            className="w-full max-w-lg bg-white border border-red-200 rounded-xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-red-100 bg-red-50 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-800">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="text-sm font-bold">هشدار: پاکسازی کامل تمام فاکتورها و سفارش‌ها</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPurgeModalOpen(false)}
+                disabled={purgeBusy}
+                aria-label="بستن"
+                className="p-1.5 text-red-700 hover:text-red-900 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handlePurgeAllOrders} className="p-5 space-y-4">
+              {purgeError && (
+                <div role="alert" className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{purgeError}</span>
+                </div>
+              )}
+              <p className="text-xs text-slate-700 leading-relaxed">
+                تمام فاکتورها، پیش‌فاکتورها، فایل‌های PDF و امضاهای مشتریان، لاگ‌های تایید و پیامک‌های سفارش‌ها به‌طور دائم حذف می‌شوند و شماره فاکتور بعدی از <span className="font-mono font-bold">1001</span> شروع خواهد شد.
+                <strong className="block mt-1.5 text-red-700">این عملیات به هیچ عنوان قابل بازگشت نیست.</strong>
+              </p>
+
+              <div>
+                <label htmlFor="purge-confirm-text" className="block text-xs font-medium text-slate-700 mb-1">
+                  برای تایید، دقیقاً عبارت <strong className="text-red-700">حذف همه</strong> را بنویسید:
+                </label>
+                <input
+                  id="purge-confirm-text"
+                  type="text"
+                  required
+                  value={purgeConfirmText}
+                  onChange={(e) => setPurgeConfirmText(e.target.value)}
+                  placeholder="حذف همه"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="purge-admin-password" className="block text-xs font-medium text-slate-700 mb-1">
+                  رمز عبور فعلی مدیر سیستم:
+                </label>
+                <input
+                  id="purge-admin-password"
+                  type="password"
+                  dir="ltr"
+                  required
+                  autoComplete="current-password"
+                  value={purgePassword}
+                  onChange={(e) => setPurgePassword(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono text-left"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={purgeBusy}
+                  onClick={() => setPurgeModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="submit"
+                  disabled={purgeBusy || purgeConfirmText.trim() !== 'حذف همه' || !purgePassword}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 disabled:bg-red-300 disabled:cursor-not-allowed rounded-lg cursor-pointer"
+                >
+                  {purgeBusy ? 'در حال پاکسازی...' : 'تایید و پاکسازی کامل'}
                 </button>
               </div>
             </form>

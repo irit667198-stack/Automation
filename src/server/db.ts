@@ -194,6 +194,7 @@ export interface DatabaseStore {
     auditEntry?: Omit<OrderAuditLog, 'id' | 'orderId' | 'createdAt'>,
   ): Order | null;
   nextInvoiceNumber(): string;
+  purgeAllOrders(): { deletedCount: number; uploadUrls: string[] };
 
   listConversationsForUser(userId: number): Conversation[];
   listAllConversationsAdmin(): Conversation[];
@@ -1655,6 +1656,36 @@ function createSqliteStore(db: any): DatabaseStore {
       const val = db.prepare("SELECT val FROM sequences WHERE name = 'invoice_seq'").get().val;
       return `INV-1405-${val}`;
     },
+    purgeAllOrders() {
+      const rows = db
+        .prepare('SELECT proforma_pdf_url, final_invoice_pdf_url, customer_signature_url FROM orders')
+        .all() as {
+        proforma_pdf_url: string;
+        final_invoice_pdf_url: string | null;
+        customer_signature_url: string | null;
+      }[];
+      const uploadUrls: string[] = [];
+      for (const r of rows) {
+        if (r.proforma_pdf_url) uploadUrls.push(r.proforma_pdf_url);
+        if (r.final_invoice_pdf_url) uploadUrls.push(r.final_invoice_pdf_url);
+        if (r.customer_signature_url) uploadUrls.push(r.customer_signature_url);
+      }
+
+      db.exec('BEGIN');
+      try {
+        db.prepare('DELETE FROM order_audit_logs').run();
+        const delOrders = db.prepare('DELETE FROM orders').run();
+        db.prepare('DELETE FROM sms_logs WHERE order_id IS NOT NULL').run();
+        db.prepare('DELETE FROM notifications WHERE order_id IS NOT NULL').run();
+        db.prepare("UPDATE sequences SET val = 1000 WHERE name = 'order_seq'").run();
+        db.prepare("UPDATE sequences SET val = 1000 WHERE name = 'invoice_seq'").run();
+        db.exec('COMMIT');
+        return { deletedCount: Number(delOrders.changes || 0), uploadUrls };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
 
     listConversationsForUser(userId) {
       const rows = db
@@ -2351,6 +2382,24 @@ function createJsonStore(jsonPath: string): DatabaseStore {
       state.counters.invoiceSeq += 1;
       persist();
       return `INV-1405-${state.counters.invoiceSeq}`;
+    },
+    purgeAllOrders() {
+      const uploadUrls: string[] = [];
+      for (const o of state.orders) {
+        if (o.proformaPdfUrl) uploadUrls.push(o.proformaPdfUrl);
+        if (o.finalInvoicePdfUrl) uploadUrls.push(o.finalInvoicePdfUrl);
+        if (o.customerSignatureUrl) uploadUrls.push(o.customerSignatureUrl);
+      }
+      const deletedCount = state.orders.length;
+      state.orders = [];
+      state.orderAuditLogs = [];
+      state.smsLogs = state.smsLogs.filter((l) => l.orderId == null);
+      state.notifications = (state.notifications ?? []).filter((n) => n.orderId == null);
+      state.counters.orderId = 0;
+      state.counters.auditLogId = 0;
+      state.counters.invoiceSeq = 1000;
+      persist();
+      return { deletedCount, uploadUrls };
     },
 
     listConversationsForUser(userId) {
